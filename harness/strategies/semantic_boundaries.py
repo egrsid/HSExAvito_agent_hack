@@ -84,6 +84,17 @@ def run_semantic_boundaries(
     evaluated: list[dict[str, Any]] = []
 
     for item in boundaries:
+        if "{" in item["input"] or "}" in item["input"]:
+            evaluated.append({"name": item["name"], "skipped": "unreplaced placeholder"})
+            continue
+        try:
+            from check_answers import validate_input
+
+            if int(pid) in (2, 3, 7, 8):
+                validate_input(int(pid), item["input"].encode("utf-8"))
+        except ValueError as exc:
+            evaluated.append({"name": item["name"], "skipped": f"invalid input: {exc}"})
+            continue
         ev: BatchEvaluation = runner.evaluate_input(
             pid,
             item["input"],

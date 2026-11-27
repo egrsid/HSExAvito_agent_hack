@@ -164,6 +164,18 @@ def run_parametric_sweep(
 
     for val in values:
         input_text = template.replace("{param}", val).strip() + "\n"
+        if "{" in input_text or "}" in input_text:
+            details.append({"value": val, "skipped": "unreplaced placeholder in template"})
+            continue
+        # Validate input constraints before running/saving (prevents invalid-input submissions!)
+        try:
+            from check_answers import validate_input
+
+            if int(pid) in (2, 3, 7, 8):
+                validate_input(int(pid), input_text.encode("utf-8"))
+        except ValueError as exc:
+            details.append({"value": val, "skipped": f"invalid input: {exc}"})
+            continue
         ev: BatchEvaluation = runner.evaluate_input(
             pid,
             input_text,
