@@ -106,3 +106,19 @@ cp .env.example .env
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Покрытие всех 10 стратегий из `concepts_brief.md`
+
+| № | Стратегия | Где реализовано / как запустить |
+| --- | --- | --- |
+| 1 | Один вход на все 5 версий (общий пул) | `python3 -m harness run <P> <file>` / `search_wa.py` |
+| 2 | Полный перебор малого диапазона | `seed_cases.py` (`python3 -B submit_tests.py seed`) |
+| 3 | Смысловые границы условия через Qwen | `python3 -m harness boundaries <P> [--save]` |
+| 4 | Гипотеза по исходнику → параметрический прогон вокруг порога | `python3 -m harness sweep <P> <V> [--save]` |
+| 5 | Построение входа из заведомо допустимого объекта | `seed_cases.py` + `harness.strategies.generate_valid_tournaments` |
+| 6 | Чекер свойств ответа (задачи 3 и 7) | `harness/checkers/problem3.py`, `problem7.py`, `check_answers.py` |
+| 7 | Метаморфные преобразования (swap S/T, сдвиги, отражения) | `python3 -m harness mutate <P> <file> [--save]` |
+| 8 | Таблица пересечения независимых свойств | `seed_cases.py` (задача 10, 81 случай) |
+| 9 | Предметный случайный поиск с фиксированным `seed` | `seed_cases.py` (задача 6) |
+| 10 | Адаптивное перераспределение бюджета + история семейств + метрики токенов | `python3 -m harness schedule --budget 5 --mode sweep --save` |
+

@@ -1,0 +1,152 @@
+"""Strategy 4: Turn a source-code bug hypothesis into a parametric sweep around a threshold."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from harness.runner import BatchEvaluation, ProblemRunner
+from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
+
+PARAMETRIC_SYSTEM_PROMPT = (
+    "Ты эксперт по поиску багов в олимпиадных решениях. По условию, эталону и исходнику "
+    "неправильной версии найди конкретное неверное допущение, константу или порог в коде. "
+    "Преврати его в параметрический шаблон входа с плейсхолдером {param} и списком значений "
+    "вокруг порога (например, порог-1, порог, порог+1). "
+    "Верни ТОЛЬКО JSON вида: "
+    '{"assumption":"конкретное допущение в коде","parameter":"имя параметра",'
+    '"template":"текст входа с {param}","values":[1,2,3],"explanation":"почему сломает"}. '
+    "Значения в values могут быть числами или строками; не повторяй уже проверенные семейства."
+)
+
+
+@dataclass
+class ParametricSweepReport:
+    problem_id: str
+    target_version: str
+    assumption: str
+    parameter: str
+    usage: QwenUsage
+    values_tested: list[str] = field(default_factory=list)
+    hacked_versions: list[str] = field(default_factory=list)
+    details: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": "parametric_sweep",
+            "problem_id": self.problem_id,
+            "target_version": self.target_version,
+            "assumption": self.assumption,
+            "parameter": self.parameter,
+            "usage": self.usage.to_dict(),
+            "values_tested": self.values_tested,
+            "hacked_versions": self.hacked_versions,
+            "details": self.details,
+        }
+
+
+def expand_parametric_values(values: list[Any], *, add_neighbors: bool = True, max_values: int = 24) -> list[str]:
+    """Expand raw parameter values, adding v-1 and v+1 around integer thresholds."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        s = str(val)
+        if s not in seen and len(expanded) < max_values:
+            seen.add(s)
+            expanded.append(s)
+
+    for v in values:
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int) and add_neighbors:
+            if v - 1 >= 1:
+                _add(v - 1)
+            _add(v)
+            _add(v + 1)
+        else:
+            _add(v)
+    return expanded
+
+
+def parse_parametric_reply(raw_reply: dict[str, Any]) -> tuple[dict[str, Any], QwenUsage]:
+    parsed, usage = extract_json_content(raw_reply)
+    for key in ("assumption", "template", "values"):
+        if key not in parsed:
+            raise ValueError(f"Missing required field {key!r} in parametric reply")
+    if not isinstance(parsed["template"], str) or "{param}" not in parsed["template"]:
+        raise ValueError("Field 'template' must be a string containing '{param}'")
+    if not isinstance(parsed["values"], list) or not parsed["values"]:
+        raise ValueError("Field 'values' must be a non-empty list")
+    return parsed, usage
+
+
+def run_parametric_sweep(
+    problem_id: str | int,
+    target_version: str,
+    runner: ProblemRunner,
+    *,
+    raw_reply: dict[str, Any] | None = None,
+    tried_families: list[str] | None = None,
+    add_neighbors: bool = True,
+    save_fn=None,
+) -> ParametricSweepReport:
+    """Ask Qwen for a code-based parametric hypothesis and sweep values around the threshold."""
+    pid = str(problem_id).strip()
+    ref_spec, versions = runner.discover_solutions(pid)
+    target_spec = next(
+        (v for v in versions if v.version_id == target_version or v.label == target_version),
+        None,
+    )
+    if target_spec is None:
+        raise ValueError(f"Target version {target_version!r} not found in problem {pid}")
+
+    if raw_reply is None:
+        statement = (runner.problem_dir(pid) / "statement.md").read_text(encoding="utf-8-sig")
+        user_payload = {
+            "problem_id": pid,
+            "target_version": target_spec.version_id,
+            "statement": statement,
+            "reference_code": ref_spec.source_path.read_text(encoding="utf-8-sig"),
+            "variant_code": target_spec.source_path.read_text(encoding="utf-8-sig"),
+            "already_tried_families": (tried_families or [])[-12:],
+        }
+        raw_reply = call_qwen(PARAMETRIC_SYSTEM_PROMPT, user_payload)
+
+    parsed, usage = parse_parametric_reply(raw_reply)
+    template: str = parsed["template"]
+    values = expand_parametric_values(parsed["values"], add_neighbors=add_neighbors)
+
+    hacked: set[str] = set()
+    details: list[dict[str, Any]] = []
+
+    for val in values:
+        input_text = template.replace("{param}", val).strip() + "\n"
+        ev: BatchEvaluation = runner.evaluate_input(
+            pid,
+            input_text,
+            input_name=f"param:{parsed.get('parameter', 'param')}={val}",
+        )
+        for v in ev.versions:
+            if v.is_hack:
+                hacked.add(v.version_id)
+                if save_fn is not None:
+                    save_fn(v.version_id, input_text.encode("utf-8"), v.verdict, v.reason)
+        details.append(
+            {
+                "value": val,
+                "reference_verdict": ev.reference.verdict,
+                "hacked": ev.hacked_versions,
+            }
+        )
+
+    return ParametricSweepReport(
+        problem_id=pid,
+        target_version=target_spec.version_id,
+        assumption=str(parsed["assumption"]),
+        parameter=str(parsed.get("parameter", "param")),
+        usage=usage,
+        values_tested=values,
+        hacked_versions=sorted(hacked),
+        details=details,
+    )
