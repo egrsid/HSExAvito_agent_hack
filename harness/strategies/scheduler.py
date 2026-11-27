@@ -192,43 +192,53 @@ def run_adaptive_round(
     round_results: list[dict[str, Any]] = []
     for pid, target_v in plan:
         tried = history.get_tried_families(pid)
-        if mode == "boundaries":
-            rep = run_semantic_boundaries(
-                pid,
-                runner,
-                tried_families=tried,
-                save_fn=save_fn,
+        try:
+            if mode == "boundaries":
+                rep = run_semantic_boundaries(
+                    pid,
+                    runner,
+                    tried_families=tried,
+                    save_fn=save_fn,
+                )
+                new_hacks = [v for v in rep.hacked_versions if v not in known]
+                known.update(new_hacks)
+                note = f"boundaries:{len(rep.evaluated)}_cases"
+                history.record_run(
+                    problem_id=pid,
+                    strategy="semantic_boundaries",
+                    family_note=note,
+                    usage=rep.usage,
+                    new_hacks=new_hacks,
+                )
+                round_results.append(rep.to_dict())
+            else:
+                rep = run_parametric_sweep(
+                    pid,
+                    target_v,
+                    runner,
+                    tried_families=tried,
+                    save_fn=save_fn,
+                )
+                new_hacks = [v for v in rep.hacked_versions if v not in known]
+                known.update(new_hacks)
+                note = f"{target_v}:{rep.parameter}:{rep.assumption[:80]}"
+                history.record_run(
+                    problem_id=pid,
+                    strategy="parametric_sweep",
+                    family_note=note,
+                    usage=rep.usage,
+                    new_hacks=new_hacks,
+                )
+                round_results.append(rep.to_dict())
+        except Exception as exc:  # noqa: BLE001 — keep round resilient to single malformed LLM reply
+            round_results.append(
+                {
+                    "problem_id": pid,
+                    "target_version": target_v,
+                    "strategy": mode,
+                    "error": str(exc),
+                }
             )
-            new_hacks = [v for v in rep.hacked_versions if v not in known]
-            known.update(new_hacks)
-            note = f"boundaries:{len(rep.evaluated)}_cases"
-            history.record_run(
-                problem_id=pid,
-                strategy="semantic_boundaries",
-                family_note=note,
-                usage=rep.usage,
-                new_hacks=new_hacks,
-            )
-            round_results.append(rep.to_dict())
-        else:
-            rep = run_parametric_sweep(
-                pid,
-                target_v,
-                runner,
-                tried_families=tried,
-                save_fn=save_fn,
-            )
-            new_hacks = [v for v in rep.hacked_versions if v not in known]
-            known.update(new_hacks)
-            note = f"{target_v}:{rep.parameter}:{rep.assumption[:80]}"
-            history.record_run(
-                problem_id=pid,
-                strategy="parametric_sweep",
-                family_note=note,
-                usage=rep.usage,
-                new_hacks=new_hacks,
-            )
-            round_results.append(rep.to_dict())
 
     return {
         "planned": plan,

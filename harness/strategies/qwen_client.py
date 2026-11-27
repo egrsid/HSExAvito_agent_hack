@@ -48,7 +48,15 @@ def extract_json_content(raw_reply: dict[str, Any]) -> tuple[dict[str, Any], Qwe
             lines = text.splitlines()
             if len(lines) >= 2 and lines[-1].strip() == "```":
                 text = "\n".join(lines[1:-1]).strip()
-        parsed = json.loads(text)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            # Fallback: extract first JSON object from surrounding prose or fenced block
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end == -1 or end <= start:
+                raise
+            parsed = json.loads(text[start : end + 1])
     else:
         parsed = raw_reply
 

@@ -71,14 +71,52 @@ def expand_parametric_values(values: list[Any], *, add_neighbors: bool = True, m
 
 def parse_parametric_reply(raw_reply: dict[str, Any]) -> tuple[dict[str, Any], QwenUsage]:
     parsed, usage = extract_json_content(raw_reply)
-    for key in ("assumption", "template", "values"):
-        if key not in parsed:
-            raise ValueError(f"Missing required field {key!r} in parametric reply")
-    if not isinstance(parsed["template"], str) or "{param}" not in parsed["template"]:
-        raise ValueError("Field 'template' must be a string containing '{param}'")
-    if not isinstance(parsed["values"], list) or not parsed["values"]:
+    assumption = str(parsed.get("assumption") or "code hypothesis")
+    param_name = str(parsed.get("parameter") or "param").strip()
+
+    # Fallback: if model returned concrete 'cases' list instead of template/values
+    if "template" not in parsed and isinstance(parsed.get("cases"), list) and parsed["cases"]:
+        concrete_inputs = [
+            c["input"] for c in parsed["cases"] if isinstance(c, dict) and isinstance(c.get("input"), str) and c["input"].strip()
+        ]
+        if concrete_inputs:
+            return {
+                "assumption": assumption,
+                "parameter": param_name,
+                "template": "{param}",
+                "values": concrete_inputs,
+                "_concrete": True,
+            }, usage
+
+    template = parsed.get("template")
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("Field 'template' must be a non-empty string")
+
+    # Normalize custom placeholder like {n}, {k}, {threshold} -> {param}
+    if "{param}" not in template and param_name and f"{{{param_name}}}" in template:
+        template = template.replace(f"{{{param_name}}}", "{param}")
+
+    values = parsed.get("values")
+    if "{param}" not in template:
+        # Model emitted a single concrete input in template without a placeholder — still evaluate it!
+        return {
+            "assumption": assumption,
+            "parameter": param_name,
+            "template": "{param}",
+            "values": [template],
+            "_concrete": True,
+        }, usage
+
+    if not isinstance(values, list) or not values:
         raise ValueError("Field 'values' must be a non-empty list")
-    return parsed, usage
+
+    return {
+        "assumption": assumption,
+        "parameter": param_name,
+        "template": template,
+        "values": values,
+        "_concrete": False,
+    }, usage
 
 
 def run_parametric_sweep(
@@ -115,7 +153,11 @@ def run_parametric_sweep(
 
     parsed, usage = parse_parametric_reply(raw_reply)
     template: str = parsed["template"]
-    values = expand_parametric_values(parsed["values"], add_neighbors=add_neighbors)
+    is_concrete = bool(parsed.get("_concrete", False))
+    values = expand_parametric_values(
+        parsed["values"],
+        add_neighbors=(add_neighbors and not is_concrete),
+    )
 
     hacked: set[str] = set()
     details: list[dict[str, Any]] = []
