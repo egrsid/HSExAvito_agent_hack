@@ -1,0 +1,174 @@
+"""One-time cached C++ compiler with portable <bits/stdc++.h> fallback."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SHIM_DIR = Path(__file__).resolve().parent / "shim"
+
+
+@dataclass(frozen=True)
+class CompileResult:
+    ok: bool
+    source_path: Path
+    binary_path: Path | None
+    command: list[str]
+    stderr: str = ""
+    cached: bool = False
+    elapsed_s: float = 0.0
+
+
+class CppCompiler:
+    """Compiles C++ sources once and caches binaries by content hash."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        compiler: str | None = None,
+        std: str = "c++20",
+    ) -> None:
+        self.cache_dir = cache_dir
+        self.bin_dir = cache_dir / "bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.compiler = compiler or self._detect_compiler()
+        self.std = std
+        self._session_cache: dict[tuple[Path, str], CompileResult] = {}
+
+    @staticmethod
+    def _detect_compiler() -> str:
+        for candidate in ("g++", "clang++", "c++"):
+            found = shutil.which(candidate)
+            if found:
+                return candidate
+        return "g++"
+
+    @staticmethod
+    def _file_hash(path: Path) -> str:
+        h = hashlib.sha256()
+        h.update(path.read_bytes())
+        return h.hexdigest()[:16]
+
+    def compile(self, source_path: Path) -> CompileResult:
+        source_path = source_path.resolve()
+        if not source_path.is_file():
+            return CompileResult(
+                ok=False,
+                source_path=source_path,
+                binary_path=None,
+                command=[],
+                stderr=f"Source file not found: {source_path}",
+            )
+
+        content_hash = self._file_hash(source_path)
+        cache_key = (source_path, content_hash)
+        if cache_key in self._session_cache:
+            prev = self._session_cache[cache_key]
+            if prev.ok and prev.binary_path and prev.binary_path.is_file():
+                return CompileResult(
+                    ok=True,
+                    source_path=source_path,
+                    binary_path=prev.binary_path,
+                    command=prev.command,
+                    stderr=prev.stderr,
+                    cached=True,
+                    elapsed_s=0.0,
+                )
+            return prev
+
+        binary_name = f"{source_path.stem}_{content_hash}"
+        binary_path = self.bin_dir / binary_name
+
+        if binary_path.is_file():
+            res = CompileResult(
+                ok=True,
+                source_path=source_path,
+                binary_path=binary_path,
+                command=[],
+                cached=True,
+                elapsed_s=0.0,
+            )
+            self._session_cache[cache_key] = res
+            return res
+
+        # Write to a temp binary and atomically rename to avoid partial binaries.
+        tmp_binary = self.bin_dir / f".{binary_name}.tmp.{time.time_ns()}"
+        cmd = [
+            self.compiler,
+            "-O2",
+            f"-std={self.std}",
+            "-Wno-narrowing",
+            "-idirafter",
+            str(SHIM_DIR),
+            str(source_path),
+            "-o",
+            str(tmp_binary),
+        ]
+
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+        except OSError as exc:
+            elapsed = time.perf_counter() - t0
+            res = CompileResult(
+                ok=False,
+                source_path=source_path,
+                binary_path=None,
+                command=cmd,
+                stderr=f"Failed to invoke compiler {self.compiler!r}: {exc}",
+                elapsed_s=elapsed,
+            )
+            self._session_cache[cache_key] = res
+            return res
+        except subprocess.TimeoutExpired:
+            elapsed = time.perf_counter() - t0
+            if tmp_binary.exists():
+                tmp_binary.unlink(missing_ok=True)
+            res = CompileResult(
+                ok=False,
+                source_path=source_path,
+                binary_path=None,
+                command=cmd,
+                stderr="Compilation timed out after 30s",
+                elapsed_s=elapsed,
+            )
+            self._session_cache[cache_key] = res
+            return res
+
+        elapsed = time.perf_counter() - t0
+        if proc.returncode != 0:
+            if tmp_binary.exists():
+                tmp_binary.unlink(missing_ok=True)
+            res = CompileResult(
+                ok=False,
+                source_path=source_path,
+                binary_path=None,
+                command=cmd,
+                stderr=proc.stderr.strip(),
+                elapsed_s=elapsed,
+            )
+            self._session_cache[cache_key] = res
+            return res
+
+        tmp_binary.replace(binary_path)
+        res = CompileResult(
+            ok=True,
+            source_path=source_path,
+            binary_path=binary_path,
+            command=cmd,
+            stderr=proc.stderr.strip(),
+            cached=False,
+            elapsed_s=elapsed,
+        )
+        self._session_cache[cache_key] = res
+        return res

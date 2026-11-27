@@ -1,3 +1,7 @@
 .vscode/
 problems/
 hackaton_info/
+.env
+.runner_cache/
+__pycache__/
+*.pyc
