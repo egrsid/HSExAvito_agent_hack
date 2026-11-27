@@ -1,6 +1,8 @@
 .vscode/
+.idea/
 problems/
 hackaton_info/
+work/
 .env
 .runner_cache/
 __pycache__/
