@@ -1,0 +1,11 @@
+{
+  "submit": {"submission_id": "sub_demoBatch"},
+  "status": {
+    "state": "completed",
+    "results": [
+      {"filename": "8-2.in", "verdict": "accepted"},
+      {"filename": "9-5.in", "verdict": "rejected"}
+    ]
+  },
+  "progress": {"solved_versions": ["4-1", "8-2"]}
+}

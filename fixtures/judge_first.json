@@ -1,0 +1,11 @@
+{
+  "submit": [
+    {"error": {"code": "CONNECTION_ERROR"}},
+    {"submission_id": "sub_demoFirst"}
+  ],
+  "status": [
+    {"state": "queued"},
+    {"state": "completed", "results": [{"filename": "4-1.in", "verdict": "accepted"}]}
+  ],
+  "progress": {"solved_versions": ["4-1"]}
+}

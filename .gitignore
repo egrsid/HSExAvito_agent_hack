@@ -1,3 +1,5 @@
 .vscode/
 problems/
-hackaton_info/
+.idea/
+work/
+__pycache__/
