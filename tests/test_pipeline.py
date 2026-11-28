@@ -1,6 +1,7 @@
 import io
 from pathlib import Path
 from shutil import copyfile
+import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -195,6 +196,56 @@ class SubmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "отклон"):
                 submit(work, client, batch, 1, 0)
             self.assertEqual(scheduler.load_known_versions(work), set())
+
+    def test_progress_ignores_metadata_and_prefers_the_observed_results_mapping(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            client = Mock(mode="live")
+            client.call.return_value = {
+                "results": {"8-2": "HACKED", "2-1": ["INVALID_TEST", "HACKED"],
+                            "7-1": {"status": "OK"}, "9-5": ["INVALID_TEST", "OK"]},
+                "solved_versions": ["4-1"],
+                "metadata": {"8-2": "INVALID_TEST", "4-1": "OK", "1-1": True},
+            }
+            self.assertEqual(show(work, client)["credited"], 2)
+            self.assertEqual(scheduler.load_known_versions(work), {"2-1", "8-2"})
+
+    def test_reconcile_persists_named_rejection_when_progress_fails(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            candidate = save_candidate(work, "4-1", b"first", "WA", "evidence")
+            client = Mock(mode="live")
+            client.call.side_effect = [
+                {"submission_id": "sub_invalid"}, {"results": {"4-1.in": "INVALID_TEST"}},
+                {"error": {"code": "CONNECTION_ERROR"}},
+            ]
+            with self.assertRaisesRegex(ValueError, "progress: CONNECTION_ERROR"):
+                submit(work, client, candidate, 1, 0)
+            self.assertEqual(show(work)["attempts"][0]["verdict"], "INVALID_TEST")
+            with self.assertRaisesRegex(ValueError, "отклон"):
+                pack(work, work / "duplicate.zip", [candidate], 10)
+
+    def test_reconcile_persists_live_progress_when_status_fails(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            candidate = save_candidate(work, "4-1", b"first", "WA", "evidence")
+            client = Mock(mode="live")
+            client.call.side_effect = [
+                {"submission_id": "sub_expired"}, {"error": {"code": "SUBMISSION_EXPIRED"}},
+                {"results": {"4-1": "HACKED", "8-2": "HACKED"}},
+            ]
+            with self.assertRaisesRegex(ValueError, "status: SUBMISSION_EXPIRED"):
+                submit(work, client, candidate, 1, 0)
+            self.assertEqual(scheduler.load_known_versions(work), {"4-1", "8-2"})
+            attempt = show(work)["attempts"][0]
+            self.assertEqual((attempt["submission_id"], attempt["verdict"]), ("sub_expired", "Засчитано"))
+
+    def test_corrupt_journal_is_not_read_as_an_empty_score(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "journal.sqlite3").write_bytes(b"corrupt")
+            with self.assertRaises(sqlite3.DatabaseError):
+                scheduler.load_known_versions(work)
 
     def test_retry_reuses_key_after_both_initial_uploads_fail(self):
         with TemporaryDirectory() as temp:

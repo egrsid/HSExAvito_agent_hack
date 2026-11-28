@@ -22,6 +22,7 @@ CLIENT = ROOT / "judge_client.py"
 LIMIT = 15 * 1024 * 1024
 ACCEPTED = {"HACKED", "AC", "ACCEPTED", "CREDITED", "COUNTED", "SOLVED", "OK", "PASSED"}
 PENDING = {"PENDING", "QUEUED", "RUNNING", "PROCESSING", "CHECKING", "RECEIVED"}
+REPLY_ERRORS = (OSError, ValueError, KeyError, IndexError)
 
 
 def inspect_payload(name, data):
@@ -171,7 +172,7 @@ def require_reply(value, command):
     return value
 
 
-def version_results(value, *, progress=False):
+def version_results(value):
     """Собирает вердикты, если ответ указывает версию по имени или полю."""
     verdicts = {}
     if isinstance(value, dict):
@@ -193,35 +194,55 @@ def version_results(value, *, progress=False):
                 verdicts[name] = normalize_verdict(verdict)
             elif name in VERSIONS and item is True:
                 verdicts[name] = "ACCEPTED"
-            elif progress and name in VERSIONS and isinstance(item, list):
-                if any(normalize_verdict(status_value(entry)) in ACCEPTED for entry in item):
-                    verdicts[name] = "ACCEPTED"
             if key in {"solved", "accepted", "credited", "solved_versions", "hacked", "completed_versions"}:
                 if isinstance(item, list):
                     verdicts.update({x: "ACCEPTED" for x in item if isinstance(x, str) and x in VERSIONS})
             if isinstance(item, (dict, list)):
-                verdicts.update(version_results(item, progress=progress))
+                verdicts.update(version_results(item))
     elif isinstance(value, list):
         for item in value:
-            verdicts.update(version_results(item, progress=progress))
+            verdicts.update(version_results(item))
     return verdicts
 
 
 def progress_credits(response):
-    return {version for version, verdict in version_results(response, progress=True).items() if verdict in ACCEPTED}
+    if not isinstance(response, dict):
+        return set()
+    results = response.get("results")
+    if isinstance(results, dict):
+        credited = set()
+        for version, value in results.items():
+            history = value if isinstance(value, list) else [value]
+            if version in VERSIONS and any(normalize_verdict(verdict) == "HACKED" for verdict in history):
+                credited.add(version)
+        return credited
+    # Older fixtures report completed versions as a top-level list.
+    solved = response.get("solved_versions")
+    if "results" not in response and isinstance(solved, list):
+        return {version for version in solved if isinstance(version, str) and version in VERSIONS}
+    return set()
 
 
 def reconcile(work, client, submission_id, attempts, interval):
-    for index in range(attempts):
-        status = require_reply(client.call("status", submission_id), "status")
-        state = normalize_verdict(status_value(status))
-        if state not in PENDING or index == attempts - 1:
-            break
-        sleep(interval)
-    progress = require_reply(client.call("progress"), "progress")
+    status = progress = None
+    state = ""
+    errors = []
+    try:
+        for index in range(attempts):
+            status = require_reply(client.call("status", submission_id), "status")
+            state = normalize_verdict(status_value(status))
+            if state not in PENDING or index == attempts - 1:
+                break
+            sleep(interval)
+    except REPLY_ERRORS as error:
+        errors.append(error)
+    try:
+        progress = require_reply(client.call("progress"), "progress")
+    except REPLY_ERRORS as error:
+        errors.append(error)
     individual = version_results(status)
     credited = progress_credits(progress)
-    if client.mode == "live":
+    if client.mode == "live" and progress is not None:
         store_credited(work, credited)
     with database(work) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -249,6 +270,10 @@ def reconcile(work, client, submission_id, attempts, interval):
                 UPDATE submitted_files SET verdict = ?
                 WHERE mode = ? AND name = ? AND sha256 = ? AND version = ?
             """, (verdict, row["mode"], row["name"], row["sha256"], version))
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ValueError("\n".join(str(error) for error in errors)) from errors[0]
     return {"mode": client.mode, "submission_id": submission_id, "status": status, "progress": progress,
             "credited_versions": [version for version in VERSIONS if version in credited]}
 

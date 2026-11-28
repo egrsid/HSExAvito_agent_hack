@@ -28,11 +28,8 @@ def load_known_versions(work_dir: Path) -> set[str]:
     path = work_dir / "journal.sqlite3"
     if not path.is_file():
         return set()
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            return credited_versions(db)
-    except sqlite3.Error:
-        return set()
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return credited_versions(db)
 
 
 def store_credited(work_dir: Path, versions: Iterable[str]) -> None:
