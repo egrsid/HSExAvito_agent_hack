@@ -161,7 +161,10 @@ class ProblemRunner:
         return self.problems_dir / str(problem_id).strip()
 
     def get_limits(self, problem_id: str | int) -> ProblemLimits:
-        return parse_problem_limits(self.problem_dir(problem_id))
+        return parse_problem_limits(
+            self.problem_dir(problem_id),
+            contest=self.problems_dir.resolve() == CONTEST_PROBLEMS_DIR.resolve(),
+        )
 
     def discover_solutions(
         self, problem_id: str | int

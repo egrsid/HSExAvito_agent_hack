@@ -8,9 +8,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness.runner import ProblemRunner, execute_command
+from harness.runner import ProblemRunner, execute_command, parse_problem_limits
 
 CXX_AVAILABLE = any(shutil.which(name) for name in ("g++", "clang++", "c++"))
+
+
+class TestContestLimits(unittest.TestCase):
+    def test_updated_cpu_limits_apply_only_to_contest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for task, expected_cpu in (("2", 1.5), ("9", 2.0)):
+                directory = Path(tmp) / task
+                directory.mkdir()
+                (directory / "statement.md").write_text(
+                    "Лимиты: 3 секунды CPU, 128 МиБ памяти.", encoding="utf-8",
+                )
+                updated = parse_problem_limits(directory, contest=True)
+                self.assertEqual(updated.cpu_seconds, expected_cpu)
+                self.assertEqual(updated.memory_mib, 128)
+                self.assertEqual(ProblemRunner(tmp).get_limits(task).cpu_seconds, 3.0)
+
 
 class TestExecutor(unittest.TestCase):
     def test_re_detection(self) -> None:

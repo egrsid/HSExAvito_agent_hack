@@ -236,7 +236,7 @@ class Runner:
         if sys.platform.startswith("linux"):
             from harness.runner import execute_command, parse_problem_limits
 
-            limits = parse_problem_limits(source.parent)
+            limits = parse_problem_limits(source.parent, contest=True)
             run = execute_command(
                 command, data, cpu_limit_s=limits.cpu_seconds, wall_timeout_s=self.timeout,
                 memory_limit_mib=limits.memory_mib,

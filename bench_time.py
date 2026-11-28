@@ -8,6 +8,7 @@ import sys
 
 from countertests import ROOT, WORK, Runner, save_candidate, solution
 from harness.input_gate import eligible_result, validate_contest_candidate
+from harness.runner import parse_problem_limits
 
 
 def fibonacci_input(count):
@@ -15,6 +16,12 @@ def fibonacci_input(count):
         raise ValueError("Вход задачи 9 должен укладываться в 1 МБ")
     data = str(count).encode("ascii") + b"\n" + (b"9" * 5000 + b"\n") * count
     return data
+
+
+def fibonacci_volume_input():
+    # Six digits and a newline for the count, then two bytes per query.
+    count = (1_000_000 - 7) // 2
+    return f"{count}\n".encode("ascii") + b"1\n" * count
 
 
 def summary(runs):
@@ -35,6 +42,7 @@ def bench(runner, root, version, data, repeats):
     task = version.split("-")[0]
     validate_contest_candidate(task, data)
     directory = root / task
+    cpu_limit = parse_problem_limits(directory, contest=True).cpu_seconds
     reference = solution(directory, f"{task}-correct")
     variant = solution(directory, version)
     reference_runs, variant_runs = [], []
@@ -57,7 +65,7 @@ def bench(runner, root, version, data, repeats):
             and variant.cpu is not None
             and eligible_result(
                 "TLE", reference_cpu=reference.cpu, candidate_cpu=variant.cpu,
-                cpu_limit=2.0, wall_timeout_seconds=variant.wall_timeout_seconds,
+                cpu_limit=cpu_limit, wall_timeout_seconds=variant.wall_timeout_seconds,
             )
             for reference, variant in zip(reference_runs, variant_runs)
         )
@@ -69,7 +77,7 @@ def bench(runner, root, version, data, repeats):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", choices=("9-5", "2-5"), default="9-5")
+    parser.add_argument("--version", choices=("9-5", "9-3", "2-5"), default="9-5")
     parser.add_argument("--work", type=Path, default=WORK)
     parser.add_argument("--problems", type=Path, default=ROOT / "problems")
     parser.add_argument("--repeats", type=int, default=3)
@@ -80,17 +88,21 @@ def main():
     runner = Runner(args.work, timeout=25, compiler=args.cxx)
     if args.version == "9-5":
         inputs = [(count, fibonacci_input(count)) for count in (20, 80)]
+    elif args.version == "9-3":
+        inputs = [("query_volume", fibonacci_volume_input())]
     else:
-        data = b"1000000000\n999999999\n"
+        data = b"1000000000\n1000000000\n"
         inputs = [("large_pair", data)]
-    report = {"version": args.version, "python": sys.version.split()[0], "cpu_limit": 2, "cases": []}
+    task = args.version.split("-")[0]
+    cpu_limit = parse_problem_limits(args.problems / task, contest=True).cpu_seconds
+    report = {"version": args.version, "python": sys.version.split()[0], "cpu_limit": cpu_limit, "cases": []}
     try:
         for size, data in inputs:
             result = bench(runner, args.problems, args.version, data, args.repeats)
             result["case"] = size
             if result["tle_candidate"]:
                 evidence = (f"{args.repeats} согласованных замера. Медиана CPU эталона {result['reference']['median_cpu']} с, "
-                            f"версии {result['version']['median_cpu']} с, лимит 2 с")
+                            f"версии {result['version']['median_cpu']} с, лимит {cpu_limit:g} с")
                 path = save_candidate(args.work, args.version, data, "TLE", evidence)
                 result["input_path"] = str(path)
             report["cases"].append(result)
