@@ -172,6 +172,15 @@ def require_reply(value, command):
     return value
 
 
+def named_verdict(value):
+    verdict = status_value(value)
+    if isinstance(verdict, list):
+        # The judge can include prior attempts in an array for this version.
+        states = {normalize_verdict(item) for item in verdict}
+        return states.pop() if len(states) == 1 else ""
+    return normalize_verdict(verdict)
+
+
 def version_results(value):
     """Собирает вердикты, если ответ указывает версию по имени или полю."""
     verdicts = {}
@@ -184,16 +193,12 @@ def version_results(value):
                 version = f"{problem}-{variant}"
         if isinstance(version, str):
             version = version.removesuffix(".in")
-            verdict = status_value(value)
-            if version in VERSIONS and isinstance(verdict, str):
-                verdicts[version] = normalize_verdict(verdict)
+            if version in VERSIONS:
+                verdicts[version] = named_verdict(value)
         for key, item in value.items():
             name = key.removesuffix(".in")
-            verdict = status_value(item)
-            if name in VERSIONS and isinstance(verdict, str):
-                verdicts[name] = normalize_verdict(verdict)
-            elif name in VERSIONS and item is True:
-                verdicts[name] = "ACCEPTED"
+            if name in VERSIONS:
+                verdicts[name] = "ACCEPTED" if item is True else named_verdict(item)
             if key in {"solved", "accepted", "credited", "solved_versions", "hacked", "completed_versions"}:
                 if isinstance(item, list):
                     verdicts.update({x: "ACCEPTED" for x in item if isinstance(x, str) and x in VERSIONS})
@@ -205,7 +210,7 @@ def version_results(value):
     return verdicts
 
 
-def progress_credits(response):
+def progress_credits(response, *, fixture=False):
     if not isinstance(response, dict):
         return set()
     results = response.get("results")
@@ -218,7 +223,7 @@ def progress_credits(response):
         return credited
     # Older fixtures report completed versions as a top-level list.
     solved = response.get("solved_versions")
-    if "results" not in response and isinstance(solved, list):
+    if fixture and "results" not in response and isinstance(solved, list):
         return {version for version in solved if isinstance(version, str) and version in VERSIONS}
     return set()
 
@@ -241,7 +246,7 @@ def reconcile(work, client, submission_id, attempts, interval):
     except REPLY_ERRORS as error:
         errors.append(error)
     individual = version_results(status)
-    credited = progress_credits(progress)
+    credited = progress_credits(progress, fixture=client.mode == "fixture")
     if client.mode == "live" and progress is not None:
         store_credited(work, credited)
     with database(work) as db:
@@ -252,8 +257,9 @@ def reconcile(work, client, submission_id, attempts, interval):
             SELECT f.* FROM submitted_files f JOIN submissions s USING(mode, name, sha256)
             WHERE s.mode = ? AND s.submission_id = ?
         """, (client.mode, submission_id)).fetchall()
-        # INVALID_TEST quarantines a hash only when the status identifies the file.
-        fallback = state if len(rows) == 1 and state not in {"COMPLETED", "INVALID_TEST"} else ""
+        # DONE is an aggregate state. Live rejection codes need a named file.
+        aggregate = {"COMPLETED", "DONE", "INVALID_TEST", "NOT_HACKED"}
+        fallback = state if len(rows) == 1 and not individual and state not in aggregate else ""
         for row in rows:
             version = row["version"]
             verdict = individual.get(version, fallback)
@@ -336,7 +342,7 @@ def submit(work, client, path, polls, interval):
 
 def show(work, client=None):
     response = require_reply(client.call("progress"), "progress") if client else None
-    credited = progress_credits(response)
+    credited = progress_credits(response, fixture=client is not None and client.mode == "fixture")
     if client and client.mode == "live":
         store_credited(work, credited)
     with database(work) as db:

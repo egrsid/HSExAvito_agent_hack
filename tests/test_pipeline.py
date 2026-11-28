@@ -185,9 +185,12 @@ class SubmissionTests(unittest.TestCase):
             progress = {"results": {"4-1": ["INVALID_TEST"]}}
             client.call.side_effect = [
                 {"submission_id": "sub_invalid"}, {"status": "INVALID_TEST"}, progress,
+                {"status": "REJECTED", "results": {"9-3": ["NOT_HACKED"]}}, progress,
                 {"results": {"4-1.in": "INVALID_TEST"}}, progress,
             ]
             submit(work, client, candidate, 1, 0)
+            self.assertIsNone(show(work)["attempts"][0]["verdict"])
+            reconcile(work, client, "sub_invalid", 1, 0)
             self.assertIsNone(show(work)["attempts"][0]["verdict"])
             with self.assertRaisesRegex(ValueError, "уже отправлен"):
                 submit(work, client, batch, 1, 0)
@@ -209,6 +212,50 @@ class SubmissionTests(unittest.TestCase):
             }
             self.assertEqual(show(work, client)["credited"], 2)
             self.assertEqual(scheduler.load_known_versions(work), {"2-1", "8-2"})
+
+    def test_legacy_progress_list_is_authoritative_only_for_fixture_display(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            candidate = save_candidate(work, "4-1", b"first", "WA", "evidence")
+            reply = {"solved_versions": ["4-1"]}
+            live = Mock(mode="live")
+            live.call.side_effect = [
+                reply, {"submission_id": "sub_live"}, {"results": {"4-1": "HACKED"}}, reply,
+            ]
+            self.assertEqual(show(work, live)["credited"], 0)
+            self.assertEqual(submit(work, live, candidate, 1, 0)["credited_versions"], [])
+            self.assertEqual(show(work)["attempts"][0]["verdict"], "Принято, ждём progress")
+            fixture = Mock(mode="fixture")
+            fixture.call.return_value = reply
+            self.assertEqual(show(work, fixture)["credited"], 1)
+            self.assertEqual(scheduler.load_known_versions(work), set())
+
+    def test_named_terminal_status_array_quarantines_only_its_candidate(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            paths = [save_candidate(work, version, b"first", "WA", "evidence")
+                     for version in ("9-3", "4-1", "8-2", "2-5")]
+            batch = work / "batch.zip"
+            pack(work, batch, paths, 10)
+            client = Mock(mode="live")
+            client.call.side_effect = [
+                {"submission_id": "sub_batch"},
+                {"state": "DONE", "results": {
+                    "9-3": ["NOT_HACKED"], "4-1.in": ["INVALID_TEST"],
+                    "2-5": ["INVALID_TEST", "NOT_HACKED"],
+                }},
+                {"results": {"8-2": ["NOT_HACKED", "INVALID_TEST"]}},
+            ]
+            submit(work, client, batch, 1, 0)
+            attempts = {row["version"]: row["verdict"] for row in show(work)["attempts"]}
+            self.assertEqual(attempts, {"9-3": "NOT_HACKED", "4-1": "INVALID_TEST", "8-2": None, "2-5": None})
+            for path in paths[:2]:
+                with self.assertRaisesRegex(ValueError, "отклон"):
+                    pack(work, work / "rejected.zip", [path], 10)
+            for path in paths[2:]:
+                with self.assertRaisesRegex(ValueError, "уже отправлен"):
+                    pack(work, work / "known.zip", [path], 10)
+            self.assertEqual(scheduler.load_known_versions(work), set())
 
     def test_reconcile_persists_named_rejection_when_progress_fails(self):
         with TemporaryDirectory() as temp:

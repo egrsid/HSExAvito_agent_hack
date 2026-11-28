@@ -8,7 +8,7 @@ import sqlite3
 from countertests import database
 
 
-CONFIRMED_REJECTIONS = frozenset({"INVALID_TEST", "REJECTED"})
+CONFIRMED_REJECTIONS = frozenset({"INVALID_TEST", "NOT_HACKED", "REJECTED"})
 
 
 def credited_versions(db: sqlite3.Connection) -> set[str]:
