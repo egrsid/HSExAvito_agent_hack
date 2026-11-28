@@ -14,6 +14,9 @@ from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 from countertests import (
     ROOT, WORK, VERSIONS, VERSION_FILE, Runner, database, digest, save_candidate, solution,
 )
+from harness.judge_state import (
+    CONFIRMED_REJECTIONS, credited_versions, normalize_verdict, store_credited, submission_state,
+)
 
 CLIENT = ROOT / "judge_client.py"
 LIMIT = 15 * 1024 * 1024
@@ -55,23 +58,44 @@ def confirm_first(work, problems, compiler=None):
     return save_candidate(work, "4-1", data, "WA", "Эталон: 2. Версия: 1")
 
 
+def blocked_pairs(db, mode):
+    blocked = {}
+    rows = db.execute("""
+        SELECT f.version, f.candidate_sha256, f.verdict, s.submission_id
+        FROM submitted_files f LEFT JOIN submissions s USING(mode, name, sha256)
+        WHERE f.mode = ?
+    """, (mode,))
+    for row in rows:
+        pair = row["version"], row["candidate_sha256"]
+        state = submission_state(row["verdict"], credited=False, confirmed_rejections=CONFIRMED_REJECTIONS)
+        if state == "rejected_by_judge":
+            blocked[pair] = "отклонён судьёй"
+        elif row["submission_id"]:
+            blocked.setdefault(pair, "уже отправлен, проверьте статус посылки")
+    return blocked
+
+
+def candidate_block_reason(version, sha256, credited, blocked):
+    if version in credited:
+        return "уже зачтён судьёй"
+    return blocked.get((version, sha256))
+
+
 def pack(work, output, paths, limit):
     if not output.name.endswith(".zip"):
         raise ValueError("Выходной файл должен иметь расширение .zip")
     with database(work) as db:
-        rows = db.execute("""
-            SELECT * FROM candidates WHERE NOT EXISTS (
-                SELECT 1 FROM submitted_files f JOIN submissions s USING(mode, name, sha256)
-                WHERE f.mode = 'live' AND f.version = candidates.version
-                AND (f.verdict = 'Засчитано'
-                     OR (f.candidate_sha256 = candidates.sha256 AND s.submission_id IS NOT NULL))
-            ) ORDER BY id
-        """).fetchall()
-        confirmed = {(row["version"], row["sha256"]) for row in db.execute("SELECT * FROM candidates")}
+        db.execute("BEGIN")
+        credited = credited_versions(db)
+        blocked = blocked_pairs(db, "live")
+        rows = db.execute("SELECT version, sha256, path FROM candidates ORDER BY id").fetchall()
+    confirmed = {(row["version"], row["sha256"]) for row in rows}
     if not paths:
         selected = {}
         for row in rows:
-            selected.setdefault(row["version"], work / row["path"])
+            version = row["version"]
+            if not candidate_block_reason(version, row["sha256"], credited, blocked):
+                selected.setdefault(version, work / row["path"])
         paths = list(selected.values())[:limit]
     buffer = io.BytesIO()
     seen = []
@@ -80,8 +104,12 @@ def pack(work, output, paths, limit):
             if not VERSION_FILE.fullmatch(path.name) or path.name in seen:
                 raise ValueError(f"Неверное или повторное имя: {path.name}")
             data = path.read_bytes()
-            if (path.stem, digest(data)) not in confirmed:
+            sha256 = digest(data)
+            if (path.stem, sha256) not in confirmed:
                 raise ValueError(f"Файл ещё не подтверждён локально: {path}")
+            reason = candidate_block_reason(path.stem, sha256, credited, blocked)
+            if reason:
+                raise ValueError(f"Кандидат для версии {path.stem} {reason}")
             seen.append(path.name)
             archive.writestr(ZipInfo(path.name), data, compress_type=ZIP_DEFLATED)
     data = buffer.getvalue()
@@ -143,7 +171,7 @@ def require_reply(value, command):
     return value
 
 
-def version_results(value):
+def version_results(value, *, progress=False):
     """Собирает вердикты, если ответ указывает версию по имени или полю."""
     verdicts = {}
     if isinstance(value, dict):
@@ -157,54 +185,69 @@ def version_results(value):
             version = version.removesuffix(".in")
             verdict = status_value(value)
             if version in VERSIONS and isinstance(verdict, str):
-                verdicts[version] = verdict.upper()
+                verdicts[version] = normalize_verdict(verdict)
         for key, item in value.items():
             name = key.removesuffix(".in")
             verdict = status_value(item)
             if name in VERSIONS and isinstance(verdict, str):
-                verdicts[name] = verdict.upper()
+                verdicts[name] = normalize_verdict(verdict)
             elif name in VERSIONS and item is True:
                 verdicts[name] = "ACCEPTED"
+            elif progress and name in VERSIONS and isinstance(item, list):
+                if any(normalize_verdict(status_value(entry)) in ACCEPTED for entry in item):
+                    verdicts[name] = "ACCEPTED"
             if key in {"solved", "accepted", "credited", "solved_versions", "hacked", "completed_versions"}:
                 if isinstance(item, list):
                     verdicts.update({x: "ACCEPTED" for x in item if isinstance(x, str) and x in VERSIONS})
             if isinstance(item, (dict, list)):
-                verdicts.update(version_results(item))
+                verdicts.update(version_results(item, progress=progress))
     elif isinstance(value, list):
         for item in value:
-            verdicts.update(version_results(item))
+            verdicts.update(version_results(item, progress=progress))
     return verdicts
+
+
+def progress_credits(response):
+    return {version for version, verdict in version_results(response, progress=True).items() if verdict in ACCEPTED}
 
 
 def reconcile(work, client, submission_id, attempts, interval):
     for index in range(attempts):
         status = require_reply(client.call("status", submission_id), "status")
-        state = status_value(status)
-        state = state.upper() if isinstance(state, str) else None
+        state = normalize_verdict(status_value(status))
         if state not in PENDING or index == attempts - 1:
             break
         sleep(interval)
     progress = require_reply(client.call("progress"), "progress")
     individual = version_results(status)
-    credited = {version for version, verdict in version_results(progress).items() if verdict in ACCEPTED}
+    credited = progress_credits(progress)
+    if client.mode == "live":
+        store_credited(work, credited)
     with database(work) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if client.mode == "live":
+            credited.update(credited_versions(db))
         rows = db.execute("""
             SELECT f.* FROM submitted_files f JOIN submissions s USING(mode, name, sha256)
             WHERE s.mode = ? AND s.submission_id = ?
         """, (client.mode, submission_id)).fetchall()
+        # INVALID_TEST quarantines a hash only when the status identifies the file.
+        fallback = state if len(rows) == 1 and state not in {"COMPLETED", "INVALID_TEST"} else ""
         for row in rows:
             version = row["version"]
-            verdict = individual.get(version)
-            if verdict is None and len(rows) == 1 and state in ACCEPTED:
-                verdict = state
-            if not verdict:
+            verdict = individual.get(version, fallback)
+            previous_state = submission_state(
+                row["verdict"], credited=row["verdict"] == "Засчитано", confirmed_rejections=CONFIRMED_REJECTIONS,
+            )
+            if version in credited:
+                verdict = "Засчитано"
+            elif not verdict or previous_state != "unknown":
                 continue
-            if verdict in ACCEPTED:
-                verdict = "Засчитано" if version in credited else "Принято, ждём progress"
+            elif verdict in ACCEPTED:
+                verdict = "Принято, ждём progress"
             db.execute("""
                 UPDATE submitted_files SET verdict = ?
                 WHERE mode = ? AND name = ? AND sha256 = ? AND version = ?
-                  AND (verdict IS NULL OR verdict != 'Засчитано')
             """, (verdict, row["mode"], row["name"], row["sha256"], version))
     return {"mode": client.mode, "submission_id": submission_id, "status": status, "progress": progress,
             "credited_versions": [version for version in VERSIONS if version in credited]}
@@ -216,15 +259,24 @@ def submit(work, client, path, polls, interval):
     sha256 = digest(data)
     key = (client.mode, path.name, sha256)
     with database(work) as db:
-        for version, candidate_hash in files.items():
-            if db.execute("SELECT 1 FROM candidates WHERE version = ? AND sha256 = ?",
-                          (version, candidate_hash)).fetchone() is None:
-                raise ValueError(f"Версия {version} ещё не подтверждена локально")
-        db.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?, ?, ?, NULL)", (*key, str(uuid4())))
-        db.executemany("INSERT OR IGNORE INTO submitted_files VALUES (?, ?, ?, ?, ?, NULL)",
-                       [(*key, version, file_hash) for version, file_hash in files.items()])
-        row = db.execute("SELECT * FROM submissions WHERE mode = ? AND name = ? AND sha256 = ?", key).fetchone()
-    submission_id = row["submission_id"]
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT retry_key, submission_id FROM submissions WHERE mode = ? AND name = ? AND sha256 = ?",
+                         key).fetchone()
+        submission_id = row["submission_id"] if row else None
+        if not submission_id:
+            credited = credited_versions(db) if client.mode == "live" else set()
+            blocked = blocked_pairs(db, client.mode)
+            for version, candidate_hash in files.items():
+                if db.execute("SELECT 1 FROM candidates WHERE version = ? AND sha256 = ?",
+                              (version, candidate_hash)).fetchone() is None:
+                    raise ValueError(f"Версия {version} ещё не подтверждена локально")
+                reason = candidate_block_reason(version, candidate_hash, credited, blocked)
+                if reason:
+                    raise ValueError(f"Кандидат для версии {version} {reason}")
+            retry_key = row["retry_key"] if row else str(uuid4())
+            db.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?, ?, ?, NULL)", (*key, retry_key))
+            db.executemany("INSERT OR IGNORE INTO submitted_files VALUES (?, ?, ?, ?, ?, NULL)",
+                           [(*key, version, file_hash) for version, file_hash in files.items()])
     if not submission_id:
         snapshot = work / "uploads" / sha256 / path.name
         snapshot.parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +293,7 @@ def submit(work, client, path, polls, interval):
         if digest(snapshot.read_bytes()) != sha256:
             raise ValueError("Изменилось содержимое сохранённой посылки")
         for _ in range(2):
-            reply = client.call("submit", snapshot, "--key", row["retry_key"])
+            reply = client.call("submit", snapshot, "--key", retry_key)
             error = reply.get("error") if isinstance(reply, dict) else None
             if not isinstance(error, dict) or error.get("code") != "CONNECTION_ERROR":
                 break
@@ -259,8 +311,11 @@ def submit(work, client, path, polls, interval):
 
 def show(work, client=None):
     response = require_reply(client.call("progress"), "progress") if client else None
-    credited = version_results(response)
+    credited = progress_credits(response)
+    if client and client.mode == "live":
+        store_credited(work, credited)
     with database(work) as db:
+        credited.update(credited_versions(db))
         candidates = list(map(dict, db.execute("SELECT * FROM candidates ORDER BY id")))
         submissions = list(map(dict, db.execute("""
             SELECT f.mode, f.name, f.version, f.verdict, s.submission_id
@@ -270,10 +325,7 @@ def show(work, client=None):
     ready = {row["version"] for row in candidates}
     versions = {}
     for version in VERSIONS:
-        if credited.get(version) in ACCEPTED:
-            versions[version] = "Засчитано"
-        elif any(row["mode"] == "live" and row["version"] == version
-                 and row["verdict"] == "Засчитано" for row in submissions):
+        if version in credited:
             versions[version] = "Засчитано"
         elif version in ready:
             versions[version] = "Подтверждено локально"

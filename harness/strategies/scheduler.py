@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harness.judge_state import load_known_versions
 from harness.runner import ProblemRunner
 from harness.strategies.parametric_sweep import run_parametric_sweep
 from harness.strategies.qwen_client import QwenUsage
@@ -104,22 +104,6 @@ class StrategyHistory:
         }
 
 
-def load_known_versions(work_dir: Path) -> set[str]:
-    """Read already-confirmed versions from work/journal.sqlite3 if present."""
-    db_path = work_dir / "journal.sqlite3"
-    if not db_path.is_file():
-        return set()
-    try:
-        conn = sqlite3.connect(db_path)
-        try:
-            rows = conn.execute("SELECT DISTINCT version FROM candidates").fetchall()
-            return {str(r[0]) for r in rows}
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return set()
-
-
 def plan_next_allocations(
     solved_versions: set[str],
     history: StrategyHistory,
@@ -186,8 +170,9 @@ def run_adaptive_round(
 ) -> dict[str, Any]:
     """Execute one adaptive round of Strategy 10 using `boundaries` or `sweep`."""
     history = StrategyHistory(work_dir / "strategy_history.json")
-    known = set(solved_override) if solved_override is not None else load_known_versions(work_dir)
-    plan = plan_next_allocations(known, history, budget=budget)
+    credited = set(solved_override) if solved_override is not None else load_known_versions(work_dir)
+    plan = plan_next_allocations(credited, history, budget=budget)
+    found_this_round: set[str] = set()
 
     round_results: list[dict[str, Any]] = []
     for pid, target_v in plan:
@@ -200,8 +185,8 @@ def run_adaptive_round(
                     tried_families=tried,
                     save_fn=save_fn,
                 )
-                new_hacks = [v for v in rep.hacked_versions if v not in known]
-                known.update(new_hacks)
+                new_hacks = [v for v in rep.hacked_versions if v not in credited and v not in found_this_round]
+                found_this_round.update(new_hacks)
                 note = f"boundaries:{len(rep.evaluated)}_cases"
                 history.record_run(
                     problem_id=pid,
@@ -219,8 +204,8 @@ def run_adaptive_round(
                     tried_families=tried,
                     save_fn=save_fn,
                 )
-                new_hacks = [v for v in rep.hacked_versions if v not in known]
-                known.update(new_hacks)
+                new_hacks = [v for v in rep.hacked_versions if v not in credited and v not in found_this_round]
+                found_this_round.update(new_hacks)
                 note = f"{target_v}:{rep.parameter}:{rep.assumption[:80]}"
                 history.record_run(
                     problem_id=pid,
