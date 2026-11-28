@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import re
 import sys
-from time import monotonic
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from harness.checkers import CUSTOM_CHECKERS, CheckerFn, CheckResult, get_checker
-from harness.input_gate import eligible_result
+from harness.input_gate import (
+    CONTEST_PROBLEM_IDS,
+    MAX_INPUT_BYTES,
+    InputBudgetExceeded,
+    eligible_result,
+    validate_candidate,
+    validate_contest_candidate,
+)
 from harness.runner.compiler import CompileResult, CppCompiler
 from harness.runner.executor import RunResult, build_command, execute_command
 from harness.runner.limits import ProblemLimits, parse_problem_limits
 
 SUPPORTED_SUFFIXES = (".py", ".cpp")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONTEST_PROBLEMS_DIR = REPO_ROOT / "problems"
 
 
 @dataclass(frozen=True)
@@ -143,9 +153,8 @@ class ProblemRunner:
         cache_dir: Path | str | None = None,
         compiler: str | None = None,
     ) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
-        self.problems_dir = Path(problems_dir) if problems_dir else repo_root / "problems"
-        self.cache_dir = Path(cache_dir) if cache_dir else repo_root / ".runner_cache"
+        self.problems_dir = Path(problems_dir) if problems_dir else CONTEST_PROBLEMS_DIR
+        self.cache_dir = Path(cache_dir) if cache_dir else REPO_ROOT / ".runner_cache"
         self.compiler = CppCompiler(cache_dir=self.cache_dir, compiler=compiler)
 
     def problem_dir(self, problem_id: str | int) -> Path:
@@ -228,7 +237,7 @@ class ProblemRunner:
     def _run_spec(
         self,
         spec: SolutionSpec,
-        input_text: str,
+        input_data: bytes,
         cpu_limit_s: float,
         memory_limit_mib: int,
         deadline: float | None,
@@ -245,27 +254,46 @@ class ProblemRunner:
             return RunResult(status, None, 0.0, comp.elapsed_s if comp else 0.0, "", reason,
                              error_message=reason)
         return execute_command(
-            cmd, input_text, cpu_limit_s=cpu_limit_s, memory_limit_mib=memory_limit_mib,
+            cmd, input_data, cpu_limit_s=cpu_limit_s, memory_limit_mib=memory_limit_mib,
             deadline=deadline,
         )
 
     def evaluate_input(
         self,
         problem_id: str | int,
-        input_text: str,
+        input_text: str | bytes,
         input_name: str = "<stdin>",
         versions: list[str] | None = None,
         cpu_limit_s: float | None = None,
         checker: CheckerFn | None = None,
         *,
+        validate: Callable[[bytes], None] | None = None,
         deadline: float | None = None,
     ) -> BatchEvaluation:
-        """Evaluate one validated input with the supplied checker or the v1 registry."""
+        """Validate contest/profile input, then evaluate with the supplied or v1 checker."""
         pid = str(problem_id).strip()
         ref_spec, all_versions = self.discover_solutions(pid)
         limits = self.get_limits(pid)
         eff_cpu_limit = cpu_limit_s if cpu_limit_s is not None else limits.cpu_seconds
         check = checker if checker is not None else get_checker(pid)
+
+        input_data = b""
+
+        def finish(reference: VersionEvaluation, versions: list[VersionEvaluation]) -> BatchEvaluation:
+            return BatchEvaluation(pid, input_name, len(input_data), eff_cpu_limit, reference, versions)
+
+        try:
+            input_data = input_text if isinstance(input_text, bytes) else input_text.encode("utf-8")
+            checker_input = input_data.decode("utf-8") if isinstance(input_text, bytes) else input_text
+        except UnicodeError as exc:
+            validation_failure = "INVALID_INPUT", str(exc)
+        else:
+            validation_failure = self._validate_input(pid, input_data, validate)
+
+        if validation_failure is not None:
+            status, reason = validation_failure
+            rejected = RunResult(status, None, 0.0, 0.0, "", "", error_message=reason)
+            return finish(_version_evaluation(ref_spec, rejected), [])
 
         wanted = {str(v).strip() for v in versions} if versions is not None else None
         selected = [
@@ -273,13 +301,13 @@ class ProblemRunner:
         ]
 
         def run(spec: SolutionSpec) -> RunResult:
-            return self._run_spec(spec, input_text, eff_cpu_limit, limits.memory_mib, deadline)
+            return self._run_spec(spec, input_data, eff_cpu_limit, limits.memory_mib, deadline)
 
         ref_run = run(ref_spec)
 
         def check_output(output: str) -> CheckResult:
             try:
-                result = check(input_text, ref_run.stdout, output)
+                result = check(checker_input, ref_run.stdout, output)
                 if result.verdict in {"OK", "WA", "CHECKER_ERROR"} and result.ok == (result.verdict == "OK"):
                     return result
                 return CheckResult(False, "CHECKER_ERROR", "Checker returned an inconsistent verdict")
@@ -323,14 +351,23 @@ class ProblemRunner:
                     )
                 version_evals.append(version_eval)
 
-        return BatchEvaluation(
-            problem_id=pid,
-            input_name=input_name,
-            input_bytes=len(input_text.encode("utf-8")),
-            cpu_limit_s=eff_cpu_limit,
-            reference=ref_eval,
-            versions=version_evals,
-        )
+        return finish(ref_eval, version_evals)
+
+    def _validate_input(
+        self, pid: str, data: bytes, validate: Callable[[bytes], None] | None,
+    ) -> tuple[str, str] | None:
+        try:
+            if validate is not None:
+                validate_candidate(data, validate=validate, max_input_bytes=MAX_INPUT_BYTES)
+            elif pid in CONTEST_PROBLEM_IDS and self.problems_dir.resolve() == CONTEST_PROBLEMS_DIR.resolve():
+                validate_contest_candidate(pid, data)
+        except InputBudgetExceeded as exc:
+            return "SKIPPED_BUDGET", str(exc)
+        except ValueError as exc:
+            return "INVALID_INPUT", str(exc)
+        except Exception as exc:
+            return "VALIDATOR_ERROR", str(exc)
+        return None
 
     def evaluate_file(
         self,
@@ -338,13 +375,19 @@ class ProblemRunner:
         input_path: Path | str,
         versions: list[str] | None = None,
         cpu_limit_s: float | None = None,
+        *,
+        checker: CheckerFn | None = None,
+        validate: Callable[[bytes], None] | None = None,
+        deadline: float | None = None,
     ) -> BatchEvaluation:
         path = Path(input_path)
-        text = path.read_text(encoding="utf-8")
         return self.evaluate_input(
             problem_id=problem_id,
-            input_text=text,
+            input_text=path.read_bytes(),
             input_name=str(path),
             versions=versions,
             cpu_limit_s=cpu_limit_s,
+            checker=checker,
+            validate=validate,
+            deadline=deadline,
         )

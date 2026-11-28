@@ -58,6 +58,14 @@ def _make_preexec(cpu_cap_seconds: int, memory_bytes: int | None):
     return _set_limits
 
 
+def _kill_process_group(pid: int) -> bool:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def _memory_failure(stderr: str) -> bool:
     return any(
         marker in stderr
@@ -128,25 +136,33 @@ def execute_command(
 
         def kill_group_on_timeout() -> None:
             nonlocal stopped_at
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
+            if _kill_process_group(proc.pid):
                 stopped_at = time.monotonic()
-            except ProcessLookupError:
-                pass
 
         timer = threading.Timer(max(0.0, stop_at - time.monotonic()), kill_group_on_timeout)
         timer.daemon = True
         timer.start()
+        wait_before_reap = hasattr(os, "waitid")
+        wait_status = None
         try:
-            _, wait_status, rusage = os.wait4(proc.pid, 0)
+            if wait_before_reap:
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                _, wait_status, rusage = os.wait4(proc.pid, 0)
         finally:
             timer.cancel()
             timer.join()
+            if wait_before_reap:
+                # Hold the leader's PID until cleanup, even when SIGXCPU or a normal exit
+                # ended the leader sooner than the wall timer.
+                _kill_process_group(proc.pid)
+                _, wait_status, rusage = os.wait4(proc.pid, 0)
+            if wait_status is not None:
+                proc.returncode = os.waitstatus_to_exitcode(wait_status)
 
         wall_time = time.monotonic() - t0
         cpu_time = rusage.ru_utime + rusage.ru_stime
-        returncode = os.waitstatus_to_exitcode(wait_status)
-        proc.returncode = returncode
+        returncode = proc.returncode
         sig_num = os.WTERMSIG(wait_status) if os.WIFSIGNALED(wait_status) else None
         fout.seek(0)
         ferr.seek(0)

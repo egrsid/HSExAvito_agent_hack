@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 MAX_INPUT_BYTES = 15 * 1024 * 1024
+CONTEST_PROBLEM_IDS = frozenset(str(task) for task in range(1, 11))
 
 
 class InputBudgetExceeded(ValueError):

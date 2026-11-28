@@ -1,8 +1,11 @@
 """Controls for contest input validation and local resource calibration."""
 
+import json
+import signal
 import sys
 import tempfile
 import unittest
+from io import BytesIO, StringIO
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -10,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from check_answers import validate_input
 from harness.checkers import CheckResult
+from harness.cli import main as cli_main
 from harness.input_gate import InputBudgetExceeded, eligible_result, validate_candidate, validate_contest_candidate
 from harness.runner import ProblemRunner, RunResult, execute_command
 from harness.strategies import generate_valid_tournaments, run_parametric_sweep, run_semantic_boundaries
@@ -116,6 +120,47 @@ class InputGateTests(unittest.TestCase):
         ))
 
 
+class BundledRunnerGateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.runner = ProblemRunner(cache_dir=self.directory / "cache")
+
+    def test_evaluate_input_rejects_malformed_bundled_input_before_running(self):
+        with patch.object(self.runner, "_run_spec") as execute:
+            invalid = self.runner.evaluate_input("2", "12\n14 16\n")
+        self.assertEqual(invalid.reference.verdict, "INVALID_INPUT")
+        self.assertEqual(invalid.versions, [])
+        execute.assert_not_called()
+
+    def test_evaluate_file_rejects_truncated_and_invalid_utf8_before_running(self):
+        broken = self.directory / "sample.in"
+        with patch.object(self.runner, "_run_spec") as execute:
+            for data in (b"3\na\nb\nc\n2\n1\n", b"\xff"):
+                broken.write_bytes(data)
+                invalid = self.runner.evaluate_file("3", broken)
+                self.assertEqual(invalid.reference.verdict, "INVALID_INPUT")
+                self.assertEqual(invalid.input_bytes, len(data))
+                self.assertEqual(invalid.hacked_versions, [])
+        execute.assert_not_called()
+
+    def test_cli_file_and_stdin_use_the_bundled_input_gate(self):
+        broken = self.directory / "sample.in"
+        broken.write_bytes(b"1\n")
+        for args, stdin in (([str(broken)], None), (["-"], BytesIO(b"1\n"))):
+            with (
+                patch("harness.cli.sys.stdin", SimpleNamespace(buffer=stdin)),
+                patch("harness.cli.sys.stdout", new_callable=StringIO) as stdout,
+                patch.object(ProblemRunner, "_run_spec") as execute,
+            ):
+                result = cli_main(["--cache-dir", str(self.directory / "cache"), "run", "2", *args, "--json"])
+            self.assertEqual(result, 1)
+            self.assertEqual(json.loads(stdout.getvalue())["reference"]["verdict"], "INVALID_INPUT")
+            execute.assert_not_called()
+
+
+
 class RunnerGateTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -126,6 +171,30 @@ class RunnerGateTests(unittest.TestCase):
         self.directory.mkdir(parents=True)
         (self.directory / "99-correct.py").write_text("print('1.0')\n")
         (self.directory / "99-1.py").write_text("print('1.00')\n")
+
+    def test_custom_validator_and_unknown_id_compatibility(self):
+        previous = self.runner.evaluate_input("99", "")
+        self.assertEqual(previous.reference.verdict, "OK")
+
+        candidate = self.directory / "custom.in"
+        candidate.write_bytes(b"custom\r\n")
+        validate = Mock()
+        evaluation = self.runner.evaluate_file("99", candidate, validate=validate)
+        validate.assert_called_once_with(b"custom\r\n")
+        self.assertEqual(evaluation.reference.verdict, "OK")
+
+        for error, verdict in (
+            (ValueError("invalid profile input"), "INVALID_INPUT"),
+            (InputBudgetExceeded("geometry limit"), "SKIPPED_BUDGET"),
+            (RuntimeError("validator unavailable"), "VALIDATOR_ERROR"),
+        ):
+            with (
+                self.subTest(verdict=verdict),
+                patch.object(self.runner, "_run_spec") as execute,
+            ):
+                rejected = self.runner.evaluate_input("99", b"custom", validate=Mock(side_effect=error))
+                self.assertEqual(rejected.reference.verdict, verdict)
+                execute.assert_not_called()
 
     def test_explicit_checker_and_legacy_fallback(self):
         def numeric(input_text, expected, actual):
@@ -189,7 +258,7 @@ class RunnerGateTests(unittest.TestCase):
                 self.assertEqual(ev.versions[0].verdict, verdict)
                 self.assertEqual(bool(ev.hacked_versions), verdict == "TLE")
                 self.assertEqual(run.call_count, 6)
-                self.assertTrue(all(call.args[1] == "same input" for call in run.call_args_list))
+                self.assertTrue(all(call.args[1] == b"same input" for call in run.call_args_list))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux resource limits")
     def test_linux_limits_distinguish_memory_wall_and_overall_deadline(self):
@@ -219,3 +288,26 @@ class RunnerGateTests(unittest.TestCase):
         self.assertEqual(run.status, "TLE")
         sleep(0.7)
         self.assertFalse(marker.exists())
+
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process-group containment")
+    def test_cpu_limit_and_normal_exit_kill_descendants_before_return(self):
+        for suffix, expected_status in (("while True: pass", "TLE"), ("", "OK")):
+            with self.subTest(status=expected_status):
+                marker = self.directory / "descendant-continued"
+                child = (
+                    "from pathlib import Path; import sys, time; "
+                    f"sys.stdin.buffer.read(); time.sleep(0.1); Path({str(marker)!r}).touch()"
+                )
+                parent = (
+                    "import subprocess, sys\n"
+                    f"child = subprocess.Popen([sys.executable, '-c', {child!r}], stdin=subprocess.PIPE)\n"
+                    f"{suffix}\n"
+                )
+                run = execute_command([sys.executable, "-c", parent], b"", cpu_limit_s=0.4, wall_timeout_s=4)
+                self.assertEqual(run.status, expected_status)
+                self.assertIsNone(run.wall_timeout_seconds)
+                if expected_status == "TLE":
+                    self.assertEqual(run.signal_num, signal.SIGXCPU)
+                sleep(0.3)
+                self.assertFalse(marker.exists())

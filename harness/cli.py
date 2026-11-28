@@ -61,17 +61,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else None
     )
 
-    input_items: list[tuple[str, str]] = []
+    input_items: list[tuple[str, str | bytes]] = []
     if not args.inputs or args.inputs == ["-"]:
-        input_items.append(("<stdin>", sys.stdin.read()))
+        stdin = getattr(sys.stdin, "buffer", sys.stdin)
+        input_items.append(("<stdin>", stdin.read()))
     else:
         for raw in args.inputs:
             p = Path(raw)
             if p.is_dir():
                 for child in sorted(p.glob("*.in")):
-                    input_items.append((str(child), child.read_text(encoding="utf-8")))
+                    input_items.append((str(child), child.read_bytes()))
             else:
-                input_items.append((str(p), p.read_text(encoding="utf-8")))
+                input_items.append((str(p), p.read_bytes()))
 
     results = [
         runner.evaluate_input(
@@ -93,7 +94,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print()
             print(_format_evaluation(res))
 
-    return 0
+    invalid = {"INVALID_INPUT", "SKIPPED_BUDGET", "VALIDATOR_ERROR"}
+    return int(any(ev.reference.verdict in invalid for ev in results))
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
