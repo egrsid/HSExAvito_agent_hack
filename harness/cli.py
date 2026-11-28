@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 from harness.checkers import check_answer
 from harness.input_gate import InputBudgetExceeded, validate_contest_candidate
+from harness.rehearsal import rehearse
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies import (
     StrategyHistory,
@@ -244,6 +246,18 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rehearse(args: argparse.Namespace) -> int:
+    if args.cases < 0 or not math.isfinite(args.seconds) or args.seconds <= 0:
+        raise ValueError("Expected a nonnegative case count and a positive time budget")
+    output = Path(args.output)
+    runner = ProblemRunner(problems_dir=args.problems_dir, cache_dir=args.cache_dir)
+    report = rehearse(runner, output, limit=args.cases, seed=args.seed, seconds=args.seconds)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return int(not report["tasks"] or any(
+        task["status"] != "completed" for task in report["tasks"].values()
+    ))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m harness",
@@ -301,12 +315,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch.add_argument("--save", action="store_true", help="Save discovered hacks to work/journal.sqlite3")
     p_sch.set_defaults(func=_cmd_schedule)
 
+    p_reh = sub.add_parser("rehearse", help="Run local correctness checks and write a per-version report")
+    p_reh.add_argument("--output", required=True, help="New or empty directory for the report and inputs")
+    p_reh.add_argument("--cases", type=int, default=32, help="Generated cases per problem, in addition to samples")
+    p_reh.add_argument("--seed", type=int, default=27)
+    p_reh.add_argument("--seconds", type=float, default=60, help="Overall local time budget")
+    p_reh.set_defaults(func=_cmd_rehearse)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "rehearse":
+        try:
+            return args.func(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     return args.func(args)
 
 

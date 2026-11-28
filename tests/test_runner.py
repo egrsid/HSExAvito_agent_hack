@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from harness.runner import ProblemRunner, execute_command
 
+CXX_AVAILABLE = any(shutil.which(name) for name in ("g++", "clang++", "c++"))
 
 class TestExecutor(unittest.TestCase):
     def test_re_detection(self) -> None:
@@ -24,7 +26,10 @@ class TestExecutor(unittest.TestCase):
             wall_timeout_s=2.0,
         )
         self.assertEqual(res.status, "TLE")
-        self.assertGreater(res.cpu_time_s, 0.25)
+        if sys.platform != "win32":
+            self.assertGreater(res.cpu_time_s, 0.25)
+        else:
+            self.assertEqual(res.cpu_time_s, 0.0)
 
     def test_launch_error_detection(self) -> None:
         res = execute_command(["/nonexistent/binary/path_xyz"], "", cpu_limit_s=1.0)
@@ -47,6 +52,7 @@ class TestProblemRunnerControlInputs(unittest.TestCase):
         self.assertEqual(by_id["4-1"].stdout_preview, "1")
         self.assertTrue(by_id["4-1"].is_hack)
 
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
     def test_problem2_cpp_compilation_and_caching(self) -> None:
         # Problem 2 includes 2-4.cpp which uses #include <bits/stdc++.h>
         comp1 = self.runner.compile_problem("2")
@@ -61,9 +67,10 @@ class TestProblemRunnerControlInputs(unittest.TestCase):
         self.assertEqual(ev.reference.verdict, "OK")
         self.assertEqual(ev.reference.stdout_preview, "2")
 
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
     def test_problem3_accepts_alternative_and_catches_3_1_bug(self) -> None:
         # On sample 3-3.in, 3-1 outputs a valid alternative optimal route -> must be OK!
-        sample = Path("hackaton_info/solution_examples/3-3.in").read_text(encoding="utf-8")
+        sample = "6\na\nb\nc\nd\ne\nf\n4\n4 3 1 6\n"
         ev_sample = self.runner.evaluate_input("3", sample, input_name="3-3.in")
         self.assertEqual(ev_sample.reference.verdict, "OK")
         self.assertEqual(ev_sample.cpu_limit_s, 0.5)
@@ -78,9 +85,11 @@ class TestProblemRunnerControlInputs(unittest.TestCase):
         self.assertEqual(by_id_bug["3-1"].verdict, "WA")
         self.assertTrue(by_id_bug["3-1"].is_hack)
 
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
     def test_problem7_accepts_valid_tables_on_samples(self) -> None:
         ev = self.runner.evaluate_input("7", "4\n3 3 3 3\n", input_name="sample2")
         self.assertEqual(ev.reference.verdict, "OK")
+        self.assertTrue(ev.versions)
         for v in ev.versions:
             self.assertIn(v.verdict, ("OK", "WA", "RE", "TLE"))
 

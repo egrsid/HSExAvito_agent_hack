@@ -42,16 +42,30 @@ contest_fixtures="$(pwd)"
 git archive HEAD | docker run --rm --init -i --pull=never --network none \
     --read-only --tmpfs /repo:exec --tmpfs /tmp \
     --mount "type=bind,src=$contest_fixtures/problems,dst=/fixtures/problems,readonly" \
-    --mount "type=bind,src=$contest_fixtures/hackaton_info,dst=/fixtures/hackaton_info,readonly" \
     --workdir /repo python:3.12-bookworm sh -ec '
       tar -xf -
       ln -s /fixtures/problems problems
-      ln -s /fixtures/hackaton_info hackaton_info
       python3 -B -m unittest discover -s tests -v
     '
 ```
 
-Для запуска конкретного доверенного входа в контейнере замените последнюю команду на `python3 -B -m harness run 3 /fixtures/hackaton_info/solution_examples/3-3.in`.
+Для запуска на контрольном входе вместо тестов укажите `printf "2 1\n1 1\n1 2\n" | python3 -B -m harness run 4 -`.
+
+## Локальная репетиция финала
+
+```powershell
+python -B -m harness --problems-dir problems --cache-dir work/rehearsal-cache rehearse --output work/rehearsal-1 --cases 32 --seconds 60
+```
+
+Команда находит папки задач и решения вида `<ID>-correct.py` и `<ID>-<номер>.py`. Также поддерживается расширение `.cpp` при наличии GCC или Clang. На выходе создаётся `report.json` со статусом каждой задачи и версии, а для подтверждённых локальных расхождений по ответу сохраняется вход. Выходной каталог должен быть новым или пустым.
+
+Для знакомых задач из корневого `problems/` используются встроенные проверки. Для незнакомой задачи с фиксированным числом целочисленных полей и единственным ответом можно заранее положить рядом с условием файл `rehearsal.json` с доверенным описанием формата. Например, для двух независимых целых полей в диапазонах 1–100 и 0–10:
+
+```json
+{"output": "tokens", "integer_ranges": [[1, 100], [0, 10]]}
+```
+
+Для неизвестного формата без такого описания команда пробует примеры из блоков кода «Ввод» и «Вывод» в `statement.md` и помечает расхождения как требующие независимого чекера. Код возврата 1 означает, что отчёт содержит неполные результаты или подходящих задач не нашлось. Действия команды локальны. На Windows раннер использует таймаут по реальному времени, а измерения CPU, лимиты памяти и калибровка TLE доступны в Linux.
 
 ## Конкурсный запуск
 

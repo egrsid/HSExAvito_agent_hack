@@ -83,7 +83,8 @@ class CppCompiler:
                 )
             return prev
 
-        binary_name = f"{source_path.stem}_{content_hash}"
+        extension = ".exe" if os.name == "nt" else ""
+        binary_name = f"{source_path.stem}_{content_hash}{extension}"
         binary_path = self.bin_dir / binary_name
 
         if binary_path.is_file():
@@ -99,7 +100,7 @@ class CppCompiler:
             return res
 
         # Write to a temp binary and atomically rename to avoid partial binaries.
-        tmp_binary = self.bin_dir / f".{binary_name}.tmp.{time.time_ns()}"
+        tmp_binary = self.bin_dir / f".{binary_name}.tmp.{time.time_ns()}{extension}"
         cmd = [
             self.compiler,
             "-O2",

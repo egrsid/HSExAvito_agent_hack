@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,12 +20,14 @@ from harness.strategies import (
     run_semantic_boundaries,
 )
 
+CXX_AVAILABLE = any(shutil.which(name) for name in ("g++", "clang++", "c++"))
 
 class TestStrategy7Mutations(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.runner = ProblemRunner()
 
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
     def test_problem8_swap_s_t_finds_8_1(self) -> None:
         # Chain 1-2-3 with S=1, T=3 -> 8-1 passes; swapping S and T -> S=3, T=1 hacks 8-1!
         base = "3 2\n1 2\n2 3\n1 3\n"
@@ -47,6 +50,7 @@ class TestStrategy7Mutations(unittest.TestCase):
             self.assertEqual(ev.reference.verdict, "OK")
             self.assertEqual(ev.reference.stdout_preview, ref_base, f"Shift {m.name} changed answer")
 
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
     def test_problem10_mutations_preserve_reference_answer(self) -> None:
         base = "4 1 1\n0 0\n6 0\n6 6\n0 6\n"
         ref_base = self.runner.evaluate_input("10", base).reference.stdout_preview

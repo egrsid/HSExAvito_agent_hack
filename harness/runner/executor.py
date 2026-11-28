@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import resource
 import signal
 import subprocess
 import sys
@@ -14,8 +13,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+if os.name == "posix":
+    import resource
+
 MAX_CAPTURE_BYTES = 20 * 1024 * 1024
 CHILD_ENV_KEYS = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
+if os.name == "nt":
+    CHILD_ENV_KEYS.update({"SYSTEMROOT", "WINDIR", "TEMP", "TMP"})
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,45 @@ def _memory_failure(stderr: str) -> bool:
     )
 
 
+def _execute_windows(cmd, input_bytes, cwd, env, wall_timeout, deadline) -> RunResult:
+    started = time.monotonic()
+    with (
+        tempfile.TemporaryFile() as fin,
+        tempfile.TemporaryFile() as fout,
+        tempfile.TemporaryFile() as ferr,
+    ):
+        fin.write(input_bytes)
+        fin.seek(0)
+        code = None
+        try:
+            remaining = deadline - time.monotonic() if deadline is not None else math.inf
+            if remaining <= 0:
+                return RunResult("SKIPPED_BUDGET", None, 0.0, time.monotonic() - started, "", "",
+                                 error_message="Overall execution budget expired")
+            budget_limited = remaining <= wall_timeout
+            proc = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=cwd,
+                                  env=env, timeout=min(wall_timeout, remaining), check=False)
+        except subprocess.TimeoutExpired:
+            status = "SKIPPED_BUDGET" if budget_limited else "TLE"
+            reason = "Overall execution budget expired" if budget_limited else "Windows wall-clock timeout"
+        except OSError as exc:
+            status, reason = "LAUNCH_ERROR", f"Failed to launch {cmd[0]!r}: {exc}"
+        else:
+            code = proc.returncode
+            status, reason = ("OK", "") if code == 0 else ("RE", f"Exited with code {code}")
+        fout.seek(0)
+        ferr.seek(0)
+        stdout = fout.read(MAX_CAPTURE_BYTES)
+        stderr = ferr.read(MAX_CAPTURE_BYTES)
+    if status in {"OK", "RE"} and MAX_CAPTURE_BYTES in {len(stdout), len(stderr)}:
+        status, reason = "OUTPUT_LIMIT", "Output reached local capture limit"
+    return RunResult(
+        status, code, 0.0, time.monotonic() - started,
+        stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace"),
+        error_message=reason, stdout_bytes=stdout, stderr_bytes=stderr,
+    )
+
+
 def execute_command(
     cmd: list[str],
     input_text: str | bytes,
@@ -102,6 +145,8 @@ def execute_command(
         memory_bytes = memory_limit_mib * 1024 * 1024
     input_bytes = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
     env = {key: value for key, value in os.environ.items() if key in CHILD_ENV_KEYS}
+    if os.name == "nt":
+        return _execute_windows(cmd, input_bytes, cwd, env, wall_timeout_s, deadline)
 
     with (
         tempfile.TemporaryFile() as fin,
