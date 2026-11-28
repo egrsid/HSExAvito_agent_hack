@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from harness.runner.executor import CHILD_ENV_KEYS
 
 SHIM_DIR = Path(__file__).resolve().parent / "shim"
 
@@ -53,7 +56,7 @@ class CppCompiler:
         h.update(path.read_bytes())
         return h.hexdigest()[:16]
 
-    def compile(self, source_path: Path) -> CompileResult:
+    def compile(self, source_path: Path, *, deadline: float | None = None) -> CompileResult:
         source_path = source_path.resolve()
         if not source_path.is_file():
             return CompileResult(
@@ -110,12 +113,14 @@ class CppCompiler:
         ]
 
         t0 = time.perf_counter()
+        timeout = 30.0 if deadline is None else max(0.0, min(30.0, deadline - time.monotonic()))
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=30.0,
+                timeout=timeout,
+                env={key: value for key, value in os.environ.items() if key in CHILD_ENV_KEYS},
                 check=False,
             )
         except OSError as exc:
@@ -139,10 +144,11 @@ class CppCompiler:
                 source_path=source_path,
                 binary_path=None,
                 command=cmd,
-                stderr="Compilation timed out after 30s",
+                stderr=f"Compilation timed out after {timeout:g}s",
                 elapsed_s=elapsed,
             )
-            self._session_cache[cache_key] = res
+            if timeout == 30.0:
+                self._session_cache[cache_key] = res
             return res
 
         elapsed = time.perf_counter() - t0

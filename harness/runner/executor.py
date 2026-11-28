@@ -1,4 +1,4 @@
-"""Subprocess execution with exact per-process CPU time measurement via os.wait4."""
+"""Subprocess execution with per-process CPU accounting via wait4."""
 
 from __future__ import annotations
 
@@ -14,14 +14,15 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-MAX_CAPTURE_BYTES = 20 * 1024 * 1024  # 20 MiB cap for captured stdout/stderr
+MAX_CAPTURE_BYTES = 20 * 1024 * 1024
+CHILD_ENV_KEYS = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
 
 
 @dataclass(frozen=True)
 class RunResult:
     """Raw execution outcome of a single Python or C++ program on one input."""
 
-    status: str  # "OK", "TLE", "RE", "LAUNCH_ERROR"
+    status: str
     returncode: int | None
     cpu_time_s: float
     wall_time_s: float
@@ -29,41 +30,70 @@ class RunResult:
     stderr: str
     signal_num: int | None = None
     error_message: str = ""
+    wall_timeout_seconds: float | None = None
+    user_cpu_s: float = 0.0
+    system_cpu_s: float = 0.0
+    stdout_bytes: bytes = b""
+    stderr_bytes: bytes = b""
 
 
-def _make_preexec(cpu_cap_seconds: int):
+def _make_preexec(cpu_cap_seconds: int, memory_bytes: int | None):
     def _set_limits() -> None:
-        # Soft/hard CPU limit slightly above cpu_limit so OS terminates runaway loops cleanly.
-        try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
-            new_soft = cpu_cap_seconds
-            new_hard = cpu_cap_seconds + 1
-            if hard != resource.RLIM_INFINITY:
-                new_hard = min(new_hard, hard)
-                new_soft = min(new_soft, new_hard)
-            resource.setrlimit(resource.RLIMIT_CPU, (new_soft, new_hard))
-        except (ValueError, OSError):
-            pass
+        _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+        new_hard = cpu_cap_seconds + 1
+        if hard != resource.RLIM_INFINITY:
+            if hard < new_hard:
+                raise ValueError("inherited hard CPU limit is too low for calibration")
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_cap_seconds, new_hard))
+
+        if memory_bytes is not None:
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            if hard != resource.RLIM_INFINITY and hard < memory_bytes:
+                raise ValueError("inherited address-space limit is below the problem limit")
+            resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+
+        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_CAPTURE_BYTES, MAX_CAPTURE_BYTES))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     return _set_limits
 
 
+def _memory_failure(stderr: str) -> bool:
+    return any(
+        marker in stderr
+        for marker in (
+            "MemoryError",
+            "std::bad_alloc",
+            "Cannot allocate memory",
+            "failed to map segment from shared object",
+        )
+    )
+
+
 def execute_command(
     cmd: list[str],
-    input_text: str,
+    input_text: str | bytes,
     cpu_limit_s: float = 2.0,
     wall_timeout_s: float | None = None,
     cwd: Path | None = None,
+    *,
+    memory_limit_mib: int | None = None,
+    deadline: float | None = None,
 ) -> RunResult:
-    """Run cmd with input_text on stdin and return exact CPU time, wall time, and status."""
+    """Run cmd on stdin, optionally capped by a monotonic overall deadline."""
     if wall_timeout_s is None:
         wall_timeout_s = max(cpu_limit_s * 3.0 + 1.0, cpu_limit_s + 2.5)
+    if deadline is not None and deadline <= time.monotonic():
+        return RunResult("SKIPPED_BUDGET", None, 0.0, 0.0, "", "",
+                         error_message="Overall execution budget expired")
 
-    # Give a small margin to RLIMIT_CPU so we can observe exact cpu_time > cpu_limit_s
-    # while still killing infinite loops promptly.
-    cpu_cap = max(2, int(math.ceil(cpu_limit_s)) + 1)
-
-    input_bytes = input_text.encode("utf-8")
+    # RLIMIT_CPU is integral. Allow enough measured CPU to confirm the calibration margin.
+    cpu_cap = math.floor(1.8 * cpu_limit_s) + 1
+    memory_bytes = None
+    if sys.platform.startswith("linux") and memory_limit_mib is not None:
+        memory_bytes = memory_limit_mib * 1024 * 1024
+    input_bytes = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
+    env = {key: value for key, value in os.environ.items() if key in CHILD_ENV_KEYS}
 
     with (
         tempfile.TemporaryFile() as fin,
@@ -71,111 +101,90 @@ def execute_command(
         tempfile.TemporaryFile() as ferr,
     ):
         fin.write(input_bytes)
-        fin.flush()
         fin.seek(0)
 
-        t0 = time.perf_counter()
+        t0 = time.monotonic()
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdin=fin,
                 stdout=fout,
                 stderr=ferr,
-                cwd=str(cwd) if cwd else None,
-                preexec_fn=_make_preexec(cpu_cap),
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+                preexec_fn=_make_preexec(cpu_cap, memory_bytes),
             )
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             return RunResult(
-                status="LAUNCH_ERROR",
-                returncode=None,
-                cpu_time_s=0.0,
-                wall_time_s=time.perf_counter() - t0,
-                stdout="",
-                stderr="",
+                "LAUNCH_ERROR", None, 0.0, time.monotonic() - t0, "", "",
                 error_message=f"Failed to launch {cmd[0]!r}: {exc}",
             )
 
-        timed_out_event = threading.Event()
+        wall_deadline = t0 + wall_timeout_s
+        budget_limited = deadline is not None and deadline <= wall_deadline
+        stop_at = deadline if budget_limited else wall_deadline
+        stopped_at = None
 
-        def _kill_on_timeout() -> None:
-            timed_out_event.set()
+        def kill_group_on_timeout() -> None:
+            nonlocal stopped_at
             try:
-                proc.kill()
-            except OSError:
+                os.killpg(proc.pid, signal.SIGKILL)
+                stopped_at = time.monotonic()
+            except ProcessLookupError:
                 pass
 
-        timer = threading.Timer(wall_timeout_s, _kill_on_timeout)
+        timer = threading.Timer(max(0.0, stop_at - time.monotonic()), kill_group_on_timeout)
         timer.daemon = True
         timer.start()
-
         try:
             _, wait_status, rusage = os.wait4(proc.pid, 0)
         finally:
             timer.cancel()
+            timer.join()
 
-        wall_time_s = time.perf_counter() - t0
-        cpu_time_s = float(rusage.ru_utime + rusage.ru_stime)
-
-        # Inform Popen that the child has been reaped so __del__ won't warn.
+        wall_time = time.monotonic() - t0
+        cpu_time = rusage.ru_utime + rusage.ru_stime
         returncode = os.waitstatus_to_exitcode(wait_status)
         proc.returncode = returncode
-
-        sig_num: int | None = None
-        if os.WIFSIGNALED(wait_status):
-            sig_num = os.WTERMSIG(wait_status)
-
+        sig_num = os.WTERMSIG(wait_status) if os.WIFSIGNALED(wait_status) else None
         fout.seek(0)
         ferr.seek(0)
-        stdout_text = fout.read(MAX_CAPTURE_BYTES).decode("utf-8", errors="replace")
-        stderr_text = ferr.read(MAX_CAPTURE_BYTES).decode("utf-8", errors="replace")
+        stdout = fout.read(MAX_CAPTURE_BYTES)
+        stderr = ferr.read(MAX_CAPTURE_BYTES)
+        stdout_text = stdout.decode("utf-8", errors="replace")
+        stderr_text = stderr.decode("utf-8", errors="replace")
 
-        is_xcpu = sig_num == signal.SIGXCPU
-        if timed_out_event.is_set() or is_xcpu or cpu_time_s > cpu_limit_s:
-            reason = (
-                f"CPU time {cpu_time_s:.4f}s exceeded limit {cpu_limit_s:.2f}s"
-                if cpu_time_s > cpu_limit_s or is_xcpu
-                else f"Wall timeout {wall_timeout_s:.2f}s exceeded (CPU {cpu_time_s:.4f}s)"
-            )
-            return RunResult(
-                status="TLE",
-                returncode=returncode,
-                cpu_time_s=cpu_time_s,
-                wall_time_s=wall_time_s,
-                stdout=stdout_text,
-                stderr=stderr_text,
-                signal_num=sig_num,
-                error_message=reason,
-            )
-
-        if returncode != 0:
-            sig_info = f" (signal {sig_num})" if sig_num is not None else ""
-            return RunResult(
-                status="RE",
-                returncode=returncode,
-                cpu_time_s=cpu_time_s,
-                wall_time_s=wall_time_s,
-                stdout=stdout_text,
-                stderr=stderr_text,
-                signal_num=sig_num,
-                error_message=f"Exited with code {returncode}{sig_info}",
-            )
+        wall_timeout = None
+        if stopped_at is not None and sig_num == signal.SIGKILL:
+            if budget_limited:
+                status, reason = "SKIPPED_BUDGET", "Overall execution budget expired"
+            else:
+                wall_timeout = stopped_at - t0
+                status, reason = "TLE", f"Wall timeout after {wall_timeout:.4f}s (CPU {cpu_time:.4f}s)"
+        elif sig_num == signal.SIGXFSZ or len(stdout) == MAX_CAPTURE_BYTES or len(stderr) == MAX_CAPTURE_BYTES:
+            status, reason = "OUTPUT_LIMIT", "Output reached local capture limit"
+        elif returncode != 0 and memory_bytes is not None and _memory_failure(stderr_text):
+            status, reason = "MLE", f"Memory allocation failed under {memory_limit_mib} MiB limit"
+        elif sig_num == signal.SIGKILL and cpu_time < cpu_cap:
+            status, reason = "ENVIRONMENT_ERROR", "Unexpected SIGKILL before local limits"
+        elif cpu_time > cpu_limit_s or sig_num == signal.SIGXCPU:
+            status, reason = "TLE", f"CPU time {cpu_time:.4f}s exceeded limit {cpu_limit_s:.2f}s"
+        elif returncode != 0:
+            status, reason = "RE", f"Exited with code {returncode}"
+        else:
+            status, reason = "OK", ""
 
         return RunResult(
-            status="OK",
-            returncode=0,
-            cpu_time_s=cpu_time_s,
-            wall_time_s=wall_time_s,
-            stdout=stdout_text,
-            stderr=stderr_text,
-            signal_num=None,
-            error_message="",
+            status, returncode, cpu_time, wall_time, stdout_text, stderr_text,
+            sig_num, reason, wall_timeout, rusage.ru_utime, rusage.ru_stime, stdout, stderr,
         )
 
 
 def build_command(source_path: Path, binary_path: Path | None = None) -> list[str]:
     """Return the argv list to execute a Python script or compiled C++ binary."""
     if source_path.suffix == ".py":
-        return [sys.executable, str(source_path)]
+        return [sys.executable, str(source_path.resolve())]
     if binary_path is not None:
-        return [str(binary_path)]
+        return [str(binary_path.resolve())]
     raise ValueError(f"Missing compiled binary for non-Python source: {source_path}")

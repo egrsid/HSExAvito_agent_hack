@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harness.input_gate import InputBudgetExceeded, validate_contest_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
 
@@ -87,11 +88,12 @@ def run_semantic_boundaries(
         if "{" in item["input"] or "}" in item["input"]:
             evaluated.append({"name": item["name"], "skipped": "unreplaced placeholder"})
             continue
+        data = item["input"].encode("utf-8")
         try:
-            from check_answers import validate_input
-
-            if int(pid) in (2, 3, 7, 8):
-                validate_input(int(pid), item["input"].encode("utf-8"))
+            validate_contest_candidate(pid, data)
+        except InputBudgetExceeded as exc:
+            evaluated.append({"name": item["name"], "skipped": "skipped_budget", "reason": str(exc)})
+            continue
         except ValueError as exc:
             evaluated.append({"name": item["name"], "skipped": f"invalid input: {exc}"})
             continue
@@ -101,10 +103,10 @@ def run_semantic_boundaries(
             input_name=f"boundary:{item['name']}",
         )
         for v in ev.versions:
-            if v.is_hack:
+            if ev.reference.verdict == "OK" and v.is_hack:
                 hacked.add(v.version_id)
                 if save_fn is not None:
-                    save_fn(v.version_id, item["input"].encode("utf-8"), v.verdict, v.reason)
+                    save_fn(v.version_id, data, v.verdict, v.reason)
         evaluated.append(
             {
                 "name": item["name"],

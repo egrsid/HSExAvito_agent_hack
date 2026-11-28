@@ -89,6 +89,8 @@ class Result:
     user_cpu: float | None = None
     system_cpu: float | None = None
     issue: str | None = None
+    status: str | None = None
+    wall_timeout_seconds: float | None = None
 
     @property
     def cpu(self):
@@ -223,8 +225,6 @@ class Runner:
     def run(self, source, data):
         if source.suffix == ".py":
             command = [sys.executable, "-I", "-B"]
-            if source.parent.name == "9" and sys.version_info >= (3, 11):
-                command += ["-X", "int_max_str_digits=5001"]
             command.append(str(source.resolve()))
         else:
             if source not in self.compiled:
@@ -233,4 +233,17 @@ class Runner:
             if issue:
                 return Result(issue=issue)
             command = [str(exe)]
+        if sys.platform.startswith("linux"):
+            from harness.runner import execute_command, parse_problem_limits
+
+            limits = parse_problem_limits(source.parent)
+            run = execute_command(
+                command, data, cpu_limit_s=limits.cpu_seconds, wall_timeout_s=self.timeout,
+                memory_limit_mib=limits.memory_mib,
+            )
+            issue = run.error_message if run.status not in {"OK", "RE"} else None
+            return Result(
+                run.stdout_bytes, run.stderr_bytes, run.returncode,
+                run.user_cpu_s, run.system_cpu_s, issue, run.status, run.wall_timeout_seconds,
+            )
         return run_process(command, data, self.timeout)

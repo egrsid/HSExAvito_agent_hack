@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import re
+import sys
+from time import monotonic
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from harness.checkers import CheckResult, check_answer
+from harness.checkers import CUSTOM_CHECKERS, CheckerFn, CheckResult, get_checker
+from harness.input_gate import eligible_result
 from harness.runner.compiler import CompileResult, CppCompiler
 from harness.runner.executor import RunResult, build_command, execute_command
 from harness.runner.limits import ProblemLimits, parse_problem_limits
@@ -29,14 +32,14 @@ class VersionEvaluation:
     version_id: str
     label: str
     language: str
-    verdict: str  # "OK", "WA", "RE", "TLE", "COMPILE_ERROR", "LAUNCH_ERROR", "CHECKER_ERROR"
+    verdict: str
     cpu_time_s: float
     wall_time_s: float
     returncode: int | None
     reason: str
     stdout_preview: str = ""
     stderr_preview: str = ""
-    is_hack: bool = False  # True when verdict is WA, RE, or TLE (judge-scorable!)
+    is_hack: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +68,8 @@ class BatchEvaluation:
 
     @property
     def hacked_versions(self) -> list[str]:
+        if self.reference.verdict != "OK":
+            return []
         return [v.version_id for v in self.versions if v.is_hack]
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,6 +89,49 @@ def _preview(text: str, limit: int = 160) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[:limit] + "...[truncated]"
+
+
+def _version_evaluation(
+    spec: SolutionSpec, run: RunResult, *, verdict: str | None = None,
+    reason: str | None = None, is_hack: bool = False,
+) -> VersionEvaluation:
+    return VersionEvaluation(
+        version_id=spec.version_id,
+        label=spec.label,
+        language=spec.language,
+        verdict=verdict if verdict is not None else run.status,
+        cpu_time_s=run.cpu_time_s,
+        wall_time_s=run.wall_time_s,
+        returncode=run.returncode,
+        reason=reason if reason is not None else (run.error_message or "Completed"),
+        stdout_preview=_preview(run.stdout),
+        stderr_preview=_preview(run.stderr),
+        is_hack=is_hack,
+    )
+
+
+def _calibrate_tle(
+    reference_runs: list[RunResult], candidate_runs: list[RunResult], cpu_limit: float,
+) -> tuple[str, str, bool]:
+    if any(run.status == "SKIPPED_BUDGET" for run in reference_runs + candidate_runs):
+        return "SKIPPED_BUDGET", "Overall budget expired during resource calibration", False
+    if any(run.status != "OK" or run.stdout != reference_runs[0].stdout for run in reference_runs):
+        return "REFERENCE_ERROR", "Reference failed or returned inconsistent output during calibration", False
+    for run in candidate_runs:
+        if run.status not in {"OK", "RE", "TLE"}:
+            return run.status, run.error_message, False
+    confirmed = all(
+        candidate.status == "TLE" and eligible_result(
+            candidate.status, reference_cpu=reference.cpu_time_s,
+            candidate_cpu=candidate.cpu_time_s, cpu_limit=cpu_limit,
+            wall_timeout_seconds=candidate.wall_timeout_seconds,
+        )
+        for reference, candidate in zip(reference_runs, candidate_runs)
+    )
+    if not confirmed:
+        return "TLE_UNCONFIRMED", "Three resource measurements did not consistently meet the TLE margin", False
+    times = ", ".join(f"{run.cpu_time_s:.4f}s" for run in candidate_runs)
+    return "TLE", f"Three calibrated TLE runs (candidate CPU: {times})", True
 
 
 class ProblemRunner:
@@ -159,11 +207,11 @@ class ProblemRunner:
         return reference, [spec for _, _, spec in candidates]
 
     def _prepare_command(
-        self, spec: SolutionSpec
+        self, spec: SolutionSpec, deadline: float | None
     ) -> tuple[list[str] | None, CompileResult | None]:
         if spec.language == "py":
             return build_command(spec.source_path), None
-        comp = self.compiler.compile(spec.source_path)
+        comp = self.compiler.compile(spec.source_path, deadline=deadline)
         if not comp.ok or comp.binary_path is None:
             return None, comp
         return build_command(spec.source_path, comp.binary_path), comp
@@ -182,12 +230,24 @@ class ProblemRunner:
         spec: SolutionSpec,
         input_text: str,
         cpu_limit_s: float,
-    ) -> tuple[RunResult | None, CompileResult | None]:
-        cmd, comp = self._prepare_command(spec)
+        memory_limit_mib: int,
+        deadline: float | None,
+    ) -> RunResult:
+        if deadline is not None and monotonic() >= deadline:
+            return RunResult("SKIPPED_BUDGET", None, 0.0, 0.0, "", "",
+                             error_message="Overall execution budget expired")
+        cmd, comp = self._prepare_command(spec, deadline)
         if cmd is None:
-            return None, comp
-        run = execute_command(cmd, input_text, cpu_limit_s=cpu_limit_s)
-        return run, comp
+            if deadline is not None and monotonic() >= deadline:
+                status, reason = "SKIPPED_BUDGET", "Overall execution budget expired"
+            else:
+                status, reason = "COMPILE_ERROR", comp.stderr if comp else "Unknown compile error"
+            return RunResult(status, None, 0.0, comp.elapsed_s if comp else 0.0, "", reason,
+                             error_message=reason)
+        return execute_command(
+            cmd, input_text, cpu_limit_s=cpu_limit_s, memory_limit_mib=memory_limit_mib,
+            deadline=deadline,
+        )
 
     def evaluate_input(
         self,
@@ -196,127 +256,72 @@ class ProblemRunner:
         input_name: str = "<stdin>",
         versions: list[str] | None = None,
         cpu_limit_s: float | None = None,
+        checker: CheckerFn | None = None,
+        *,
+        deadline: float | None = None,
     ) -> BatchEvaluation:
-        """Run reference once and evaluate all (or selected) candidate versions on input_text."""
+        """Evaluate one validated input with the supplied checker or the v1 registry."""
         pid = str(problem_id).strip()
         ref_spec, all_versions = self.discover_solutions(pid)
         limits = self.get_limits(pid)
         eff_cpu_limit = cpu_limit_s if cpu_limit_s is not None else limits.cpu_seconds
+        check = checker if checker is not None else get_checker(pid)
 
-        if versions is not None:
-            wanted = {str(v).strip() for v in versions}
-            selected = [
-                v
-                for v in all_versions
-                if v.label in wanted or v.version_id in wanted
-            ]
-        else:
-            selected = all_versions
+        wanted = {str(v).strip() for v in versions} if versions is not None else None
+        selected = [
+            v for v in all_versions if wanted is None or v.label in wanted or v.version_id in wanted
+        ]
 
-        # 1. Run reference solution once
-        ref_run, ref_comp = self._run_spec(ref_spec, input_text, eff_cpu_limit)
-        if ref_run is None:
-            ref_eval = VersionEvaluation(
-                version_id=ref_spec.version_id,
-                label=ref_spec.label,
-                language=ref_spec.language,
-                verdict="COMPILE_ERROR",
-                cpu_time_s=0.0,
-                wall_time_s=ref_comp.elapsed_s if ref_comp else 0.0,
-                returncode=None,
-                reason=ref_comp.stderr if ref_comp else "Unknown compile error",
-                stderr_preview=_preview(ref_comp.stderr if ref_comp else ""),
-            )
-            return BatchEvaluation(
-                problem_id=pid,
-                input_name=input_name,
-                input_bytes=len(input_text.encode("utf-8")),
-                cpu_limit_s=eff_cpu_limit,
-                reference=ref_eval,
-                versions=[],
-            )
+        def run(spec: SolutionSpec) -> RunResult:
+            return self._run_spec(spec, input_text, eff_cpu_limit, limits.memory_mib, deadline)
 
-        ref_eval = VersionEvaluation(
-            version_id=ref_spec.version_id,
-            label=ref_spec.label,
-            language=ref_spec.language,
-            verdict=ref_run.status,
-            cpu_time_s=ref_run.cpu_time_s,
-            wall_time_s=ref_run.wall_time_s,
-            returncode=ref_run.returncode,
-            reason=ref_run.error_message or "Reference completed",
-            stdout_preview=_preview(ref_run.stdout),
-            stderr_preview=_preview(ref_run.stderr),
-        )
+        ref_run = run(ref_spec)
 
-        if ref_run.status != "OK":
-            # Reference failed (e.g., invalid input or TLE on reference) — stop before scoring versions.
-            return BatchEvaluation(
-                problem_id=pid,
-                input_name=input_name,
-                input_bytes=len(input_text.encode("utf-8")),
-                cpu_limit_s=eff_cpu_limit,
-                reference=ref_eval,
-                versions=[],
-            )
+        def check_output(output: str) -> CheckResult:
+            try:
+                result = check(input_text, ref_run.stdout, output)
+                if result.verdict in {"OK", "WA", "CHECKER_ERROR"} and result.ok == (result.verdict == "OK"):
+                    return result
+                return CheckResult(False, "CHECKER_ERROR", "Checker returned an inconsistent verdict")
+            except Exception as exc:
+                return CheckResult(False, "CHECKER_ERROR", f"Checker failed: {exc}")
 
-        # 2. Run and check each candidate version
+        ref_eval = _version_evaluation(ref_spec, ref_run)
+        if ref_run.status == "OK" and (checker is not None or pid in CUSTOM_CHECKERS):
+            control = check_output(ref_run.stdout)
+            if not control.ok:
+                ref_eval = _version_evaluation(ref_spec, ref_run, verdict="CHECKER_ERROR", reason=control.reason)
+
         version_evals: list[VersionEvaluation] = []
-        for spec in selected:
-            cand_run, cand_comp = self._run_spec(spec, input_text, eff_cpu_limit)
-            if cand_run is None:
-                version_evals.append(
-                    VersionEvaluation(
-                        version_id=spec.version_id,
-                        label=spec.label,
-                        language=spec.language,
-                        verdict="COMPILE_ERROR",
-                        cpu_time_s=0.0,
-                        wall_time_s=cand_comp.elapsed_s if cand_comp else 0.0,
-                        returncode=None,
-                        reason=cand_comp.stderr if cand_comp else "Unknown compile error",
-                        stderr_preview=_preview(cand_comp.stderr if cand_comp else ""),
-                        is_hack=False,
+        reference_runs = [ref_run]
+        if ref_eval.verdict == "OK":
+            for spec in selected:
+                candidate = run(spec)
+                if candidate.status == "OK":
+                    result = check_output(candidate.stdout)
+                    version_eval = _version_evaluation(
+                        spec, candidate, verdict=result.verdict, reason=result.reason,
+                        is_hack=result.verdict == "WA",
                     )
-                )
-                continue
-
-            if cand_run.status != "OK":
-                version_evals.append(
-                    VersionEvaluation(
-                        version_id=spec.version_id,
-                        label=spec.label,
-                        language=spec.language,
-                        verdict=cand_run.status,
-                        cpu_time_s=cand_run.cpu_time_s,
-                        wall_time_s=cand_run.wall_time_s,
-                        returncode=cand_run.returncode,
-                        reason=cand_run.error_message,
-                        stdout_preview=_preview(cand_run.stdout),
-                        stderr_preview=_preview(cand_run.stderr),
-                        is_hack=cand_run.status in ("RE", "TLE"),
+                elif candidate.status == "TLE" and sys.platform.startswith("linux"):
+                    # Two further runs on identical input, with paired reference measurements.
+                    if len(reference_runs) == 1:
+                        reference_runs.extend(run(ref_spec) for _ in range(2))
+                    candidate_runs = [candidate, run(spec), run(spec)]
+                    verdict, reason, confirmed = _calibrate_tle(
+                        reference_runs, candidate_runs, eff_cpu_limit,
                     )
-                )
-                continue
-
-            check_res: CheckResult = check_answer(
-                pid, input_text, ref_run.stdout, cand_run.stdout
-            )
-            version_evals.append(
-                VersionEvaluation(
-                    version_id=spec.version_id,
-                    label=spec.label,
-                    language=spec.language,
-                    verdict=check_res.verdict,
-                    cpu_time_s=cand_run.cpu_time_s,
-                    wall_time_s=cand_run.wall_time_s,
-                    returncode=cand_run.returncode,
-                    reason=check_res.reason,
-                    stdout_preview=_preview(cand_run.stdout),
-                    stderr_preview=_preview(cand_run.stderr),
-                    is_hack=check_res.verdict == "WA",
-                )
-            )
+                    version_eval = _version_evaluation(
+                        spec, candidate, verdict=verdict, reason=reason, is_hack=confirmed,
+                    )
+                else:
+                    reason = candidate.error_message
+                    if candidate.status == "TLE":
+                        reason += "; resource verdict requires Linux calibration"
+                    version_eval = _version_evaluation(
+                        spec, candidate, reason=reason, is_hack=candidate.status == "RE",
+                    )
+                version_evals.append(version_eval)
 
         return BatchEvaluation(
             problem_id=pid,

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from harness.checkers import check_answer
+from harness.input_gate import InputBudgetExceeded, validate_contest_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies import (
     StrategyHistory,
@@ -152,11 +153,20 @@ def _cmd_mutate(args: argparse.Namespace) -> int:
 
     summary = []
     for m in mutations:
+        data = m.input_text.encode("utf-8")
+        try:
+            validate_contest_candidate(args.problem, data)
+        except InputBudgetExceeded as exc:
+            summary.append({"mutation": m.name, "skipped": "skipped_budget", "reason": str(exc)})
+            continue
+        except ValueError as exc:
+            summary.append({"mutation": m.name, "skipped": f"invalid input: {exc}"})
+            continue
         ev = runner.evaluate_input(args.problem, m.input_text, input_name=f"mut:{m.name}")
         if save_fn is not None:
             for v in ev.versions:
                 if v.is_hack:
-                    save_fn(v.version_id, m.input_text.encode("utf-8"), v.verdict, f"[{m.name}] {v.reason}")
+                    save_fn(v.version_id, data, v.verdict, f"[{m.name}] {v.reason}")
         summary.append(ev.to_dict())
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))

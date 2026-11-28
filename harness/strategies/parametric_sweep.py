@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from harness.input_gate import InputBudgetExceeded, validate_contest_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
 
@@ -168,11 +169,12 @@ def run_parametric_sweep(
             details.append({"value": val, "skipped": "unreplaced placeholder in template"})
             continue
         # Validate input constraints before running/saving (prevents invalid-input submissions!)
+        data = input_text.encode("utf-8")
         try:
-            from check_answers import validate_input
-
-            if int(pid) in (2, 3, 7, 8):
-                validate_input(int(pid), input_text.encode("utf-8"))
+            validate_contest_candidate(pid, data)
+        except InputBudgetExceeded as exc:
+            details.append({"value": val, "skipped": "skipped_budget", "reason": str(exc)})
+            continue
         except ValueError as exc:
             details.append({"value": val, "skipped": f"invalid input: {exc}"})
             continue
@@ -182,10 +184,10 @@ def run_parametric_sweep(
             input_name=f"param:{parsed.get('parameter', 'param')}={val}",
         )
         for v in ev.versions:
-            if v.is_hack:
+            if ev.reference.verdict == "OK" and v.is_hack:
                 hacked.add(v.version_id)
                 if save_fn is not None:
-                    save_fn(v.version_id, input_text.encode("utf-8"), v.verdict, v.reason)
+                    save_fn(v.version_id, data, v.verdict, v.reason)
         details.append(
             {
                 "value": val,

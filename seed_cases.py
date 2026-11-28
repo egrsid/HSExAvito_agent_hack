@@ -4,6 +4,7 @@ from itertools import product
 from random import Random
 
 from countertests import Runner, database
+from harness.input_gate import InputBudgetExceeded
 from search_wa import review_case
 
 
@@ -104,9 +105,12 @@ def seed(problems, work, compiler=None):
             try:
                 observations = review_case(
                     problems / str(task), data, runner, work,
-                    input_already_checked=task not in (2, 3, 7, 8), versions=sorted(remaining),
+                    versions=sorted(remaining),
                 )
                 checked += 1
+            except InputBudgetExceeded as error:
+                issues.add(f"skipped_budget: {error}")
+                continue
             except (ValueError, OSError) as error:
                 issues.add(str(error))
                 break

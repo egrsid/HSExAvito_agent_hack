@@ -6,8 +6,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from check_answers import validate_input
 from countertests import ROOT, WORK, Runner, save_candidate, solution
+from harness.input_gate import eligible_result, validate_contest_candidate
 
 
 def fibonacci_input(count):
@@ -24,7 +24,8 @@ def summary(runs):
         "range_cpu": [round(min(times), 6), round(max(times), 6)] if times else None,
         "runs": [
             {"user_cpu": run.user_cpu, "system_cpu": run.system_cpu,
-             "code": run.code, "issue": run.issue}
+             "code": run.code, "status": run.status, "issue": run.issue,
+             "wall_timeout_seconds": run.wall_timeout_seconds}
             for run in runs
         ],
     }
@@ -32,6 +33,7 @@ def summary(runs):
 
 def bench(runner, root, version, data, repeats):
     task = version.split("-")[0]
+    validate_contest_candidate(task, data)
     directory = root / task
     reference = solution(directory, f"{task}-correct")
     variant = solution(directory, version)
@@ -39,13 +41,28 @@ def bench(runner, root, version, data, repeats):
     for _ in range(repeats):
         reference_runs.append(runner.run(reference, data))
         variant_runs.append(runner.run(variant, data))
-    comparable = all(run.code == 0 and not run.issue for run in reference_runs + variant_runs)
-    same_output = comparable and len({
-        tuple(run.stdout.split()) for run in reference_runs + variant_runs
-    }) == 1
-    candidate = same_output and all(
-        run.cpu is not None and run.cpu < 2 for run in reference_runs
-    ) and all(run.cpu is not None and run.cpu > 2 for run in variant_runs)
+    all_runs = reference_runs + variant_runs
+    same_output = (
+        all(run.code == 0 for run in all_runs)
+        and len({tuple(run.stdout.split()) for run in all_runs}) == 1
+    )
+    candidate = (
+        repeats >= 3
+        and sys.platform.startswith("linux")
+        and len({run.stdout for run in reference_runs}) == 1
+        and all(
+            reference.status == "OK"
+            and variant.status == "TLE"
+            and reference.cpu is not None
+            and variant.cpu is not None
+            and eligible_result(
+                "TLE", reference_cpu=reference.cpu, candidate_cpu=variant.cpu,
+                cpu_limit=2.0, wall_timeout_seconds=variant.wall_timeout_seconds,
+            )
+            for reference, variant in zip(reference_runs, variant_runs)
+        )
+        and all(run.code != 0 or run.stdout.split() == reference_runs[0].stdout.split() for run in variant_runs)
+    )
     return {"bytes": len(data), "reference": summary(reference_runs), "version": summary(variant_runs),
             "same_output": same_output, "tle_candidate": candidate}
 
@@ -65,7 +82,6 @@ def main():
         inputs = [(count, fibonacci_input(count)) for count in (20, 80)]
     else:
         data = b"1000000000\n999999999\n"
-        validate_input(2, data)
         inputs = [("large_pair", data)]
     report = {"version": args.version, "python": sys.version.split()[0], "cpu_limit": 2, "cases": []}
     try:
@@ -73,9 +89,9 @@ def main():
             result = bench(runner, args.problems, args.version, data, args.repeats)
             result["case"] = size
             if result["tle_candidate"]:
-                evidence = (f"Медиана CPU эталона {result['reference']['median_cpu']} с, "
+                evidence = (f"{args.repeats} согласованных замера. Медиана CPU эталона {result['reference']['median_cpu']} с, "
                             f"версии {result['version']['median_cpu']} с, лимит 2 с")
-                path = save_candidate(args.work, args.version, data, "TLE-кандидат", evidence)
+                path = save_candidate(args.work, args.version, data, "TLE", evidence)
                 result["input_path"] = str(path)
             report["cases"].append(result)
     except (ValueError, OSError) as error:
@@ -84,7 +100,7 @@ def main():
     output = json.dumps(report, ensure_ascii=False, indent=2)
     (args.work / f"bench-{args.version}.json").write_text(output, encoding="utf-8")
     print(output)
-    return 0 if all(case["same_output"] for case in report["cases"]) else 1
+    return 0 if all(case["same_output"] or case["tle_candidate"] for case in report["cases"]) else 1
 
 
 if __name__ == "__main__":

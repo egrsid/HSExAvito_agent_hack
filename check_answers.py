@@ -2,6 +2,8 @@
 
 import re
 
+from harness.input_gate import InputBudgetExceeded
+
 
 def integer(word):
     if re.fullmatch(rb"[+-]?[0-9]{1,12}", word) is None:
@@ -21,11 +23,64 @@ def check_range(value, low, high):
         raise ValueError(f"{value} вне диапазона {low}..{high}")
 
 
+MAX_POLYGON_CHECK_VERTICES = 256
+
+
+def cross(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def on_segment(a, b, p):
+    return (
+        min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
+        and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+    )
+
+
+def segments_intersect(a, b, c, d):
+    abc, abd = cross(a, b, c), cross(a, b, d)
+    cda, cdb = cross(c, d, a), cross(c, d, b)
+    return (
+        (abc * abd < 0 and cda * cdb < 0)
+        or (abc == 0 and on_segment(a, b, c))
+        or (abd == 0 and on_segment(a, b, d))
+        or (cda == 0 and on_segment(c, d, a))
+        or (cdb == 0 and on_segment(c, d, b))
+    )
+
+
+def validate_simple_polygon(vertices):
+    count = len(vertices)
+    if len(set(vertices)) != count:
+        raise ValueError("Вершины многоугольника должны различаться")
+    if count > MAX_POLYGON_CHECK_VERTICES:
+        raise InputBudgetExceeded("проверка простоты большого многоугольника")
+    if count < 3:
+        # The statement explicitly includes one and two vertices.
+        return
+    edges = list(zip(vertices, vertices[1:] + vertices[:1]))
+    if sum(a[0] * b[1] - a[1] * b[0] for a, b in edges) == 0:
+        raise ValueError("Нулевая площадь многоугольника")
+    for i, (a, b) in enumerate(edges):
+        c = vertices[(i + 2) % count]
+        if cross(a, b, c) == 0 and (on_segment(a, b, c) or on_segment(b, c, a)):
+            raise ValueError("Смежные рёбра многоугольника перекрываются")
+        for j in range(i + 2, count - (i == 0)):
+            c, d = edges[j]
+            if segments_intersect(a, b, c, d):
+                raise ValueError("Рёбра многоугольника пересекаются")
+
+
 def validate_input(task, data):
     lines = data.strip().splitlines()
     if not lines:
         raise ValueError("Пустой вход")
-    if task == 2:
+    if task == 1:
+        if len(lines) != 1:
+            raise ValueError("Нужна одна строка")
+        for value in numbers(lines[0], 5):
+            check_range(value, 1, 10**6)
+    elif task == 2:
         if len(lines) != 2:
             raise ValueError("Нужно две строки")
         for line in lines:
@@ -35,7 +90,7 @@ def validate_input(task, data):
         check_range(count, 1, 1000)
         if len(lines) != count + 3:
             raise ValueError("Неверное число строк для файлового менеджера")
-        names = [name.strip() for name in lines[1:count + 1]]
+        names = lines[1:count + 1]
         if len(set(names)) != count or any(not re.fullmatch(rb"[a-z]{1,2000}", n) for n in names):
             raise ValueError("Имена файлов должны быть допустимыми и уникальными")
         queries = numbers(lines[-2], 1)[0]
@@ -44,6 +99,29 @@ def validate_input(task, data):
         for target in targets:
             check_range(target, 1, count)
         return names, targets
+    elif task == 4:
+        if len(lines) != 3:
+            raise ValueError("Нужны три строки")
+        count, capacity = numbers(lines[0], 2)
+        check_range(count, 1, 100)
+        check_range(capacity, 1, 10000)
+        for line in lines[1:]:
+            for value in numbers(line, count):
+                check_range(value, 1, 100)
+    elif task == 5:
+        count = numbers(lines[0], 1)[0]
+        check_range(count, 1, 1000)
+        if len(lines) != count + 1:
+            raise ValueError("Неверное число строк с расписанием касс")
+        for line in lines[1:]:
+            for value, limit in zip(numbers(line, 4), (23, 59, 23, 59)):
+                check_range(value, 0, limit)
+    elif task == 6:
+        if len(lines) != 2:
+            raise ValueError("Нужно две строки")
+        check_range(numbers(lines[0], 1)[0], 1, 10**9)
+        for rate in numbers(lines[1], 31):
+            check_range(rate, 1, 10**9)
     elif task == 7:
         count = numbers(lines[0], 1)[0]
         check_range(count, 1, 100)
@@ -88,8 +166,30 @@ def validate_input(task, data):
         if len(seen) != vertices:
             raise ValueError("Граф не связен")
         return vertices, edges
+    elif task == 9:
+        if len(data) > 1_000_000:
+            raise ValueError("Размер входа превышает 1 Мб")
+        count = numbers(lines[0], 1)[0]
+        check_range(count, 1, 10**6)
+        if len(lines) != count + 1:
+            raise ValueError("Неверное число строк с запросами")
+        for line in lines[1:]:
+            if re.fullmatch(rb"[+-]?[0-9]{1,5000}", line.strip()) is None:
+                raise ValueError("В запросе ожидается целое число длиной до 5000 цифр")
+    elif task == 10:
+        count, x, y = numbers(lines[0], 3)
+        check_range(count, 1, 90000)
+        if len(lines) != count + 1:
+            raise ValueError("Неверное число строк с вершинами")
+        vertices = [tuple(numbers(line, 2)) for line in lines[1:]]
+        check_range(x, -10**4, 10**4)
+        check_range(y, -10**4, 10**4)
+        for a, b in vertices:
+            check_range(a, -10**4, 10**4)
+            check_range(b, -10**4, 10**4)
+        validate_simple_polygon(vertices)
     else:
-        raise ValueError("Поиск поддерживает задачи 2, 3, 7 и 8")
+        raise ValueError(f"Нет валидатора для задачи {task}")
     return None
 
 

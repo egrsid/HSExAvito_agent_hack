@@ -10,8 +10,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from check_answers import answer, validate_input
+from check_answers import answer
 from countertests import ROOT, WORK, Runner, VERSIONS, database, save_candidate, solution
+from harness.checkers import CUSTOM_CHECKERS
+from harness.input_gate import InputBudgetExceeded, validate_contest_candidate
 
 
 def parsed_reply(reply):
@@ -76,17 +78,21 @@ def ask_qwen(directory, target, previous):
         raise ValueError("Не удалось подключиться к Qwen") from error
 
 
-def review_case(directory, data, runner, work, *, input_already_checked=False, versions=None):
+def review_case(directory, data, runner, work, *, versions=None):
     task = int(directory.name)
-    spec = None if input_already_checked else validate_input(task, data)
-    if task == 8 and spec is not None:
-        vertices, edges = spec
-        if vertices > 2000 or edges > 10000:
-            raise ValueError("Для локального поиска WA берём графы до 2000 вершин и 10000 рёбер")
+    validate_contest_candidate(task, data)
     reference = runner.run(solution(directory, f"{task}-correct"), data)
     if reference.issue or reference.code != 0:
         raise ValueError(reference.issue or f"Эталон завершился с кодом {reference.code}")
-    expected = answer(task, spec, reference.stdout)
+    checker = CUSTOM_CHECKERS.get(str(task))
+    if checker is not None:
+        input_text = data.decode("ascii")
+        reference_output = reference.stdout.decode("utf-8", errors="replace")
+        control = checker(input_text, reference_output, reference_output)
+        if not control.ok:
+            raise ValueError(f"Некорректный ответ эталона: {control.reason}")
+    else:
+        expected = answer(task, None, reference.stdout)
     observations = {}
     for number in versions if versions is not None else range(1, 6):
         version = f"{task}-{number}"
@@ -97,19 +103,27 @@ def review_case(directory, data, runner, work, *, input_already_checked=False, v
             continue
         if result.issue:
             observations[version] = result.issue
-        elif result.code != 0:
+            continue
+        if result.code != 0:
             observations[version] = f"RE, код выхода {result.code}"
+            continue
+        if checker is not None:
+            checked = checker(input_text, reference_output, result.stdout.decode("utf-8", errors="replace"))
+            if checked.verdict != "WA":
+                observations[version] = "Допустимый ответ" if checked.ok else f"Ошибка чекера: {checked.reason}"
+                continue
+            evidence = checked.reason
         else:
             try:
-                actual = answer(task, spec, result.stdout)
+                actual = answer(task, None, result.stdout)
                 if actual == expected:
                     observations[version] = "Совпало с эталоном"
                     continue
                 evidence = f"Эталон: {str(expected)[:160]}. Версия: {str(actual)[:160]}"
             except ValueError as error:
                 evidence = f"Неверный формат или смысл ответа: {error}"
-            path = save_candidate(work, version, data, "WA", evidence)
-            observations[version] = f"WA, {path}"
+        path = save_candidate(work, version, data, "WA", evidence)
+        observations[version] = f"WA, {path}"
     return observations
 
 
@@ -139,8 +153,8 @@ def main():
     directory = args.task
     if args.version not in VERSIONS or args.version.rsplit("-", 1)[0] != directory.name:
         parser.error("Версия должна относиться к указанной папке задачи")
-    if directory.name not in ("2", "3", "7", "8"):
-        parser.error("Поддерживаются задачи 2, 3, 7 и 8")
+    if directory.name not in ("2", "3", "6", "7", "8", "10"):
+        parser.error("Поддерживаются задачи 2, 3, 6, 7, 8 и 10")
     if args.attempts < 1:
         parser.error("--attempts должен быть положительным")
     expected_dir = ROOT / "problems" / directory.name
@@ -183,6 +197,9 @@ def main():
                             found.add(version)
                             if first_wa is None:
                                 first_wa = round(monotonic() - started, 3)
+                except InputBudgetExceeded as error:
+                    entry["skipped"] = "skipped_budget"
+                    entry["issue"] = str(error)
                 except (ValueError, OSError) as error:
                     entry["issue"] = str(error)
                 report["cases"].append(entry)
