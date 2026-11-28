@@ -1,0 +1,408 @@
+"""Phase 2 shape-inferred & static-signal-driven 0-token micro-fuzzer."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterator
+from itertools import product, repeat
+from random import Random
+from string import ascii_lowercase
+
+from harness.input_gate import InputBudgetExceeded, validate_candidate
+from harness.strategies.mutations import apply_mutations, tournament_scores
+from harness.strategies.signals import SuspectCard
+
+_INT_TOKEN_RE = re.compile(r"^[+-]?\d+$")
+_WORD_TOKEN_RE = re.compile(r"^[a-z]+$")
+
+COMMON_NUMBER_TRAPS = (
+    0,
+    1,
+    2,
+    -1,
+    7,
+    29,
+    49,
+    46341,
+    46342,
+    50000,
+    999999999,
+    1000000000,
+    2147483647,
+    2147483648,
+)
+
+
+def _infer_shape(sample_bytes: bytes) -> str:
+    text = sample_bytes.decode("utf-8", errors="replace").strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "unknown"
+    rows = [ln.split() for ln in lines]
+
+    if (
+        len(rows) >= 4
+        and len(rows[0]) == 3
+        and all(_INT_TOKEN_RE.match(t) for t in rows[0])
+        and int(rows[0][0]) == len(rows) - 1
+        and all(len(r) == 2 and all(_INT_TOKEN_RE.match(t) for t in r) for r in rows[1:])
+    ):
+        return "polygon"
+
+    if (
+        len(rows) >= 4
+        and len(rows[0]) == 2
+        and all(_INT_TOKEN_RE.match(t) for t in rows[0])
+        and int(rows[0][1]) in (len(rows) - 2, len(rows) - 1)
+        and all(len(r) == 2 and all(_INT_TOKEN_RE.match(t) for t in r) for r in rows[1:])
+    ):
+        return "graph"
+
+    if (
+        len(rows) >= 4
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+    ):
+        n = int(rows[0][0])
+        if 1 <= n <= len(rows) - 2 and all(len(r) == 1 and _WORD_TOKEN_RE.match(r[0]) for r in rows[1 : n + 1]):
+            return "string_list"
+
+    if (
+        len(rows) == 2
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+        and len(rows[1]) == int(rows[0][0])
+        and all(_INT_TOKEN_RE.match(t) for t in rows[1])
+    ):
+        k = int(rows[0][0])
+        vals = [int(t) for t in rows[1]]
+        if k >= 2 and vals == sorted(vals, reverse=True) and sum(vals) == k * (k - 1):
+            return "tournament"
+
+    if len(rows) <= 2 and all(len(r) <= 5 and all(_INT_TOKEN_RE.match(t) for t in r) for r in rows):
+        return "small_ints"
+
+    if (
+        len(rows) >= 2
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+        and len(rows) == int(rows[0][0]) + 1
+        and all(len(r) == 1 and _INT_TOKEN_RE.match(t) for r in rows[1:] for t in r)
+    ):
+        return "int_queries"
+
+    if len(rows) == 2 and len(rows[0]) == 1 and len(rows[1]) >= 10 and all(_INT_TOKEN_RE.match(t) for t in rows[1]):
+        return "rate_table"
+
+    if len(rows) == 3 and len(rows[0]) == 2 and all(_INT_TOKEN_RE.match(t) for r in rows for t in r):
+        return "knapsack"
+
+    if (
+        len(rows) >= 2
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+        and len(rows) == int(rows[0][0]) + 1
+        and all(len(r) == 4 and all(_INT_TOKEN_RE.match(t) for t in r) for r in rows[1:])
+    ):
+        return "intervals"
+
+    return "generic"
+
+
+def _sample_constant_probes(samples: list[bytes], card: SuspectCard) -> Iterator[bytes]:
+    probe_values: list[int] = []
+    seen_vals: set[int] = set()
+    for c in card.suspect_constants[:8]:
+        for delta in (-1, 0, 1):
+            v = c + delta
+            if v not in seen_vals:
+                seen_vals.add(v)
+                probe_values.append(v)
+    for v in (0, 1, 2, -1, 49, 46341, 1000000000):
+        if v not in seen_vals:
+            seen_vals.add(v)
+            probe_values.append(v)
+
+    for sample in samples[:2]:
+        lines = sample.decode("utf-8", errors="replace").splitlines()
+        tokens_per_line = [ln.split() for ln in lines if ln.strip()]
+        int_positions = [
+            (li, ti)
+            for li, row in enumerate(tokens_per_line)
+            for ti, tok in enumerate(row)
+            if _INT_TOKEN_RE.match(tok)
+        ]
+        # Probe single-position substitutions and uniform scalar fills across small samples
+        for li, ti in int_positions[:4]:
+            for val in probe_values:
+                mutated = [row.copy() for row in tokens_per_line]
+                mutated[li][ti] = str(val)
+                yield ("\n".join(" ".join(r) for r in mutated) + "\n").encode("utf-8")
+        if 1 <= len(int_positions) <= 5:
+            for c in card.suspect_constants[:6]:
+                for delta in (-1, 0, 1):
+                    mutated = [row.copy() for row in tokens_per_line]
+                    for li, ti in int_positions:
+                        mutated[li][ti] = str(c + delta)
+                    yield ("\n".join(" ".join(r) for r in mutated) + "\n").encode("utf-8")
+
+
+def _small_int_cases(samples: list[bytes], card: SuspectCard) -> Iterator[bytes]:
+    if not samples:
+        return
+    lines = [ln.split() for ln in samples[0].decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    counts = [len(r) for r in lines]
+    if counts == [1, 1]:
+        for a, b in product(range(1, 9), repeat=2):
+            yield f"{a}\n{b}\n".encode("ascii")
+        for a, b in (
+            (46341, 46341),
+            (50000, 50001),
+            (999999999, 1000000000),
+            (1000000000, 1000000000),
+            (1, 999999999),
+        ):
+            yield f"{a}\n{b}\n".encode("ascii")
+    elif len(counts) == 1 and counts[0] == 5:
+        for c in (2, *card.suspect_constants[:6]):
+            for delta in (-1, 0, 1):
+                v = max(1, c + delta)
+                yield f"{v} 1 {v} 1 1\n".encode("ascii")
+                yield f"{v} {v} {v} 1 2\n".encode("ascii")
+
+
+def _knapsack_cases() -> Iterator[bytes]:
+    for count, capacity in product((1, 2), repeat=2):
+        for values in product((1, 2), repeat=2 * count):
+            w = " ".join(map(str, values[:count]))
+            c = " ".join(map(str, values[count:]))
+            yield f"{count} {capacity}\n{w}\n{c}\n".encode("ascii")
+
+
+def _intervals_cases() -> Iterator[bytes]:
+    for body in (
+        "1\n0 0 0 0\n",
+        "1\n23 0 2 0\n",
+        "1\n10 5 10 20\n",
+        "1\n10 20 10 5\n",
+        "2\n22 0 2 0\n1 0 3 0\n",
+        "3\n22 0 5 0\n23 0 4 0\n1 0 3 0\n",
+        "2\n9 0 17 0\n10 30 18 15\n",
+        "2\n14 0 18 0\n10 0 14 1\n",
+        "2\n9 0 10 0\n10 0 11 0\n",
+        "2\n22 0 4 0\n23 0 2 0\n",
+        "3\n1 0 23 0\n12 0 12 0\n22 0 2 0\n",
+        "2\n9 30 14 0\n14 15 21 0\n",
+    ):
+        yield body.encode("ascii")
+
+
+def _rate_table_cases(samples: list[bytes]) -> Iterator[bytes]:
+    width = len(samples[0].decode("utf-8", errors="replace").splitlines()[1].split()) if samples else 31
+    # IEEE-754 float reciprocal traps (e.g. 1.0 / (1.0 / 49) > 49)
+    for trap in (7, 29, 49, 98, 99):
+        rates = [trap] + [1] * max(0, width - 1)
+        yield f"{trap}\n{' '.join(map(str, rates))}\n".encode("ascii")
+    yield ("150\n" + " ".join(map(str, [3, 37, 28, 99, 62] + [1] * max(0, width - 5))) + "\n").encode("ascii")
+    rng = Random(27)
+    for _ in range(30):
+        sec = rng.randint(1, 24)
+        rates = [rng.randint(1, 12) for _ in range(min(5, width))] + [1] * max(0, width - 5)
+        yield f"{sec}\n{' '.join(map(str, rates))}\n".encode("ascii")
+    for idx in range(36):
+        sec = (29, 30, 31, 49, 59, 60, 61)[idx % 7]
+        rates = [rng.randint(1, 30) for _ in range(min(5, width))] + [1] * max(0, width - 5)
+        yield f"{sec}\n{' '.join(map(str, rates))}\n".encode("ascii")
+
+
+def _tournament_cases() -> Iterator[bytes]:
+    seen: set[tuple[int, tuple[int, ...]]] = set()
+    for count in (2, 3, 4):
+        pair_count = count * (count - 1) // 2
+        for results in product((0, 1, 2), repeat=pair_count):
+            ordered = tournament_scores(count, results)
+            if (count, ordered) not in seen:
+                seen.add((count, ordered))
+                yield f"{count}\n{' '.join(map(str, ordered))}\n".encode("ascii")
+    rng = Random(42)
+    for k in (5, 6, 7, 8):
+        # Skewed + uniform random realizable tournaments catch greedy re-sort failures quickly
+        for idx in range(18):
+            if idx % 2 == 0:
+                strength = [rng.random() for _ in range(k)]
+                outcomes = []
+                for a in range(k):
+                    for b in range(a + 1, k):
+                        if abs(strength[a] - strength[b]) < 0.2:
+                            outcomes.append(1)
+                        elif strength[a] > strength[b]:
+                            outcomes.append(2 if rng.random() < 0.85 else 1)
+                        else:
+                            outcomes.append(0 if rng.random() < 0.85 else 1)
+            else:
+                pair_count = k * (k - 1) // 2
+                outcomes = [rng.choice((0, 1, 2)) for _ in range(pair_count)]
+            ordered = tournament_scores(k, outcomes)
+            if (k, ordered) not in seen:
+                seen.add((k, ordered))
+                yield f"{k}\n{' '.join(map(str, ordered))}\n".encode("ascii")
+
+
+def _graph_cases(samples: list[bytes], card: SuspectCard) -> Iterator[bytes]:
+    yield b"3 2\n1 2\n2 3\n3 1\n"
+    yield b"4 4\n1 2\n1 3\n2 4\n3 4\n1 4\n"
+
+    signal_codes = {s.code for s in card.signals}
+    if "BUFFER_BOUND" in signal_codes or not signal_codes:
+        yield ("\n".join(["2 100000", *repeat("1 2", 100_000), "1 2"]) + "\n").encode("ascii")
+
+    # Layered diamond chain kills unvisited shortest-path traversal (2^k blowup)
+    for diamonds in (4, 15, 22):
+        edges: list[str] = []
+        for idx in range(diamonds):
+            base = 1 + 3 * idx
+            a, b, c, nxt = base, base + 1, base + 2, base + 3
+            edges.extend((f"{a} {b}", f"{a} {c}", f"{b} {nxt}", f"{c} {nxt}"))
+        n_v = 1 + 3 * diamonds
+        yield ("\n".join([f"{n_v} {len(edges)}", *edges, f"1 {n_v}"]) + "\n").encode("ascii")
+
+    if {"QUADRATIC_ALLOCATION", "HIGHER_LOOP_DEPTH"} & signal_codes:
+        edges = [f"{i} {i + 1}" for i in range(1, 40_000)]
+        yield ("\n".join(["40000 39999", *edges, "1 40000"]) + "\n").encode("ascii")
+
+    for s in samples[:1]:
+        for mut in apply_mutations("8", s.decode("utf-8", errors="replace")):
+            yield mut.input_text.encode("utf-8")
+
+
+def _string_list_cases(card: SuspectCard) -> Iterator[bytes]:
+    yield ("\n".join(["8", *("a" * i for i in range(1, 9)), "4", "5 5 1 8"]) + "\n").encode("ascii")
+    # Increasing prefix chain exercises up vs down vs Alt asymmetry
+    yield ("\n".join(["20", *("a" * i for i in range(1, 21)), "4", "12 1 10 20"]) + "\n").encode("ascii")
+    # Classic small-alphabet random prefix/suffix collisions (e.g. "abx", "az", "cbx")
+    rng = Random(27)
+    for _ in range(40):
+        n = rng.randint(5, 10)
+        pool: set[str] = set()
+        while len(pool) < n:
+            length = rng.randint(1, 5)
+            pool.add("".join(rng.choice("abc") for _ in range(length)))
+        names = list(pool)
+        targets = [rng.randint(1, n) for _ in range(rng.randint(2, 6))]
+        yield ("\n".join([str(n), *names, str(len(targets)), " ".join(map(str, targets))]) + "\n").encode("ascii")
+    # Diverse ~800 files triggers small polynomial hash mod collisions
+    many: list[str] = []
+    for i in range(800):
+        c1, c2, c3 = ascii_lowercase[i % 26], ascii_lowercase[(i // 26) % 26], ascii_lowercase[(i // 676) % 26]
+        many.append(f"{c3}{c2}{c1}x{c1}{c2}")
+    yield ("\n".join([str(len(many)), *many, "6", "1 100 250 400 600 800"]) + "\n").encode("ascii")
+
+    if any(s.code == "HIGHER_LOOP_DEPTH" for s in card.signals):
+        long_names = [
+            "a" * 1995 + f"{ascii_lowercase[(i // 676) % 26]}{ascii_lowercase[(i // 26) % 26]}{ascii_lowercase[i % 26]}"
+            for i in range(950)
+        ]
+        yield ("\n".join(["950", *long_names, "2", "1 950"]) + "\n").encode("ascii")
+
+
+def _polygon_cases() -> Iterator[bytes]:
+    # Degenerate vertex counts and extreme local-min/max vertex points
+    yield b"1 0 0\n0 0\n"
+    yield b"2 0 0\n0 0\n2 0\n"
+    yield b"3 0 0\n0 0\n2 2\n-2 2\n"
+    yield b"3 0 2\n0 0\n2 -2\n-2 -2\n"
+    # C-shaped concave pocket tests convex-hull / polar-sort bugs
+    yield b"8 4 3\n0 0\n6 0\n6 2\n2 2\n2 4\n6 4\n6 6\n0 6\n"
+    shapes = (
+        ((0, 0), (6, 0), (6, 6), (0, 6)),
+        ((0, 0), (6, 0), (6, 2), (2, 2), (2, 6), (0, 6)),
+        ((0, 0), (6, 2), (4, 6), (2, 6)),
+        ((0, 0), (8, 0), (8, 8), (5, 3), (3, 8), (0, 8)),
+    )
+    points = ((1, 1), (1, 4), (4, 1), (4, 4), (3, 7), (-1, 1), (0, 0))
+    for shape in shapes:
+        for x, y in points:
+            rows = [f"{len(shape)} {x} {y}", *(f"{a} {b}" for a, b in shape)]
+            yield ("\n".join(rows) + "\n").encode("ascii")
+            rev = list(reversed(shape))
+            yield ("\n".join([f"{len(shape)} {x} {y}", *(f"{a} {b}" for a, b in rev)]) + "\n").encode("ascii")
+
+
+def _int_queries_cases(card: SuspectCard) -> Iterator[bytes]:
+    yield b"1\n1000000016000000064\n"
+    yield b"4\n0\n1\n2\n4\n"
+    signal_codes = {s.code for s in card.signals}
+    if "PYTHON_BIGINT_STR_DIGITS" in signal_codes or not signal_codes:
+        yield ("1\n" + "9" * 4500 + "\n").encode("ascii")
+        yield ("1\n" + "9" * 5000 + "\n").encode("ascii")
+    if "HIGHER_LOOP_DEPTH" in signal_codes:
+        yield ("40\n" + ("9" * 5000 + "\n") * 40).encode("ascii")
+    if "PYTHON_SLOW_IO" in signal_codes:
+        count = 450_000
+        yield (f"{count}\n" + "1\n" * count).encode("ascii")
+
+
+def generate_universal_cases(
+    statement_text: str,
+    cards: list[SuspectCard],
+    validate_fn,
+    *,
+    max_input_bytes: int,
+    max_cases: int = 260,
+) -> Iterator[bytes]:
+    """Yield deduplicated, validated 0-token candidates driven by sample shape & static signals."""
+    from harness.task_profile import extract_samples
+
+    samples = [inp for inp, _ in extract_samples(statement_text)]
+    merged_consts: list[int] = []
+    merged_signals = []
+    for card in cards:
+        for c in card.suspect_constants:
+            if c not in merged_consts:
+                merged_consts.append(c)
+        merged_signals.extend(card.signals)
+    combined_card = SuspectCard(
+        language=cards[0].language if cards else "cpp",
+        signals=tuple(merged_signals),
+        suspect_constants=tuple(merged_consts),
+    )
+
+    streams: list[Iterator[bytes]] = []
+    shapes = {_infer_shape(s) for s in samples}
+    if "small_ints" in shapes:
+        streams.append(_small_int_cases(samples, combined_card))
+    if "knapsack" in shapes:
+        streams.append(_knapsack_cases())
+    if "intervals" in shapes:
+        streams.append(_intervals_cases())
+    if "rate_table" in shapes:
+        streams.append(_rate_table_cases(samples))
+    if "tournament" in shapes:
+        streams.append(_tournament_cases())
+    if "graph" in shapes:
+        streams.append(_graph_cases(samples, combined_card))
+    if "string_list" in shapes:
+        streams.append(_string_list_cases(combined_card))
+    if "polygon" in shapes:
+        streams.append(_polygon_cases())
+    if "int_queries" in shapes:
+        streams.append(_int_queries_cases(combined_card))
+    streams.append(_sample_constant_probes(samples, combined_card))
+
+    seen_hashes: set[str] = set()
+    emitted = 0
+    for stream in streams:
+        for data in stream:
+            if emitted >= max_cases:
+                return
+            digest = hashlib.sha256(data).hexdigest()
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            try:
+                validate_candidate(data, validate=validate_fn, max_input_bytes=max_input_bytes)
+            except (InputBudgetExceeded, ValueError):
+                continue
+            emitted += 1
+            yield data

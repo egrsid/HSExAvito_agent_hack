@@ -175,9 +175,9 @@ class ProblemRunner:
             raise FileNotFoundError(f"Problem directory not found: {pdir}")
 
         reference: SolutionSpec | None = None
-        candidates: list[tuple[int, str, SolutionSpec]] = []
+        candidates: list[tuple[int, int, str, SolutionSpec]] = []
 
-        version_re = re.compile(rf"^{re.escape(pid)}-(\d+)$")
+        version_re = re.compile(rf"^{re.escape(pid)}-(?!correct$)(.+)$")
 
         for path in sorted(pdir.iterdir()):
             if not path.is_file() or path.suffix not in SUPPORTED_SUFFIXES:
@@ -195,15 +195,17 @@ class ProblemRunner:
             else:
                 m = version_re.match(stem)
                 if m:
-                    num = int(m.group(1))
+                    raw_label = m.group(1)
+                    is_num = raw_label.isdigit()
                     candidates.append(
                         (
-                            num,
+                            0 if is_num else 1,
+                            int(raw_label) if is_num else 0,
                             stem,
                             SolutionSpec(
                                 problem_id=pid,
                                 version_id=stem,
-                                label=str(num),
+                                label=str(int(raw_label)) if is_num else raw_label,
                                 source_path=path,
                                 language=lang,
                             ),
@@ -215,8 +217,8 @@ class ProblemRunner:
                 f"Reference solution '{pid}-correct.py/.cpp' not found in {pdir}"
             )
 
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return reference, [spec for _, _, spec in candidates]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        return reference, [spec for _, _, _, spec in candidates]
 
     def _prepare_command(
         self, spec: SolutionSpec, deadline: float | None

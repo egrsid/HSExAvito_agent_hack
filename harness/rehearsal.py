@@ -12,25 +12,9 @@ from harness.input_gate import CONTEST_PROBLEM_IDS, validate_contest_candidate
 from harness.runner import ProblemRunner
 from harness.runner.runner import CONTEST_PROBLEMS_DIR
 from harness.strategies.online_cases import generate_cases
+from harness.task_profile import extract_samples
 
-_SAMPLE_BLOCK = re.compile(
-    r"^\s*(?:\*\*)?(ввод|вывод|input|output)(?:\*\*)?:?[^\S\n]*\n"
-    r"\s*\x60{3}[^\n]*\n(.*?)^\x60{3}[^\S\n]*$",
-    re.IGNORECASE | re.MULTILINE | re.DOTALL,
-)
 _KNOWN_GENERATORS = {"2", "3", "6", "7", "8", "10"}
-
-
-def _samples(statement: Path):
-    if not statement.is_file():
-        return
-    pending = None
-    for label, data in _SAMPLE_BLOCK.findall(statement.read_text(encoding="utf-8-sig")):
-        if label.lower() in {"ввод", "input"}:
-            pending = data.encode("utf-8")
-        elif pending is not None:
-            yield pending, data
-            pending = None
 
 
 def _integer_cases(ranges, limit, seed):
@@ -92,7 +76,7 @@ def _check_problem(runner, directory, output, limit, seed, deadline, result):
     result["versions"] = versions
     if not versions:
         raise ValueError("No versions found")
-    samples = list(_samples(directory / "statement.md"))
+    samples = extract_samples(directory / "statement.md")
     profile = directory / "rehearsal.json"
     known = runner.problems_dir.resolve() == CONTEST_PROBLEMS_DIR.resolve() and pid in CONTEST_PROBLEM_IDS
     generated = ()
@@ -149,11 +133,12 @@ def _check_problem(runner, directory, output, limit, seed, deadline, result):
                 result["status"] = "budget_exhausted"
                 return
             entry["tested"] += 1
-            if version.verdict == "WA" and version.is_hack and entry["status"] != "local_mismatch":
+            if version.is_hack and (version.verdict in {"RE", "TLE"} or known or configured) and entry["status"] != "local_mismatch":
                 target = output / pid / f"{version.version_id}.in"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-                entry.update(status="local_mismatch", input=target.relative_to(output).as_posix(),
+                entry.update(status="local_mismatch", verdict=version.verdict,
+                             input=target.relative_to(output).as_posix(),
                              reason=version.reason)
             elif entry["status"] != "local_mismatch":
                 if version.verdict == "OK":

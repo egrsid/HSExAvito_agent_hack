@@ -10,8 +10,20 @@ DEFAULT_CPU_LIMIT_S = 2.0
 DEFAULT_MEMORY_LIMIT_MIB = 256
 CONTEST_CPU_LIMITS = {"2": 1.5, "9": 2.0}
 
-_CPU_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*секунд\w*\s+CPU", re.IGNORECASE)
-_MEM_RE = re.compile(r"(\d+)\s*МиБ\s+памяти", re.IGNORECASE)
+_CPU_RE = re.compile(
+    r"(?:"
+    r"(\d+(?:[.,]\d+)?)\s*(?:секунд\w*(?:\s+CPU)?|seconds?(?:\s+CPU)?|sec\b|s\b)"
+    r"|(?:ограничение\s+времени|time\s+limit)\s*:?\s*(\d+(?:[.,]\d+)?)"
+    r")",
+    re.IGNORECASE,
+)
+_MEM_RE = re.compile(
+    r"(?:"
+    r"(\d+)\s*(?:МиБ|МБ|MiB|MB)(?:\s+памяти)?"
+    r"|(?:ограничение\s+памяти|memory\s+limit)\s*:?\s*(\d+)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -33,12 +45,14 @@ def parse_problem_limits(problem_dir: Path, *, contest: bool = False) -> Problem
 
     cpu_match = _CPU_RE.search(head)
     if cpu_match:
-        cpu_seconds = float(cpu_match.group(1).replace(",", "."))
+        raw_cpu = cpu_match.group(1) or cpu_match.group(2)
+        cpu_seconds = float(raw_cpu.replace(",", "."))
     if contest:
         cpu_seconds = CONTEST_CPU_LIMITS.get(problem_dir.name, cpu_seconds)
 
     mem_match = _MEM_RE.search(head)
     if mem_match:
-        memory_mib = int(mem_match.group(1))
+        raw_mem = mem_match.group(1) or mem_match.group(2)
+        memory_mib = int(raw_mem)
 
     return ProblemLimits(cpu_seconds=cpu_seconds, memory_mib=memory_mib)

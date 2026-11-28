@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -104,20 +105,33 @@ class StrategyHistory:
         }
 
 
+def _problem_tie_key(pid: str) -> tuple[int, int, str]:
+    if pid.isdigit():
+        return (0, -int(pid), pid)
+    return (-1, 0, pid)
+
+
 def plan_next_allocations(
     solved_versions: set[str],
     history: StrategyHistory,
     *,
     budget: int = 5,
     problems: tuple[str, ...] = ALL_PROBLEMS,
+    catalog: Mapping[str, Sequence[str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Allocate `budget` attempts across unsolved problems with exploration + exploitation.
 
-    Skips fully solved problems (5/5). Returns list of (problem_id, target_version).
+    Skips fully solved problems. Accepts an arbitrary `catalog` mapping problem ID -> versions.
+    Returns list of (problem_id, target_version).
     """
     states: list[ProblemBudgetState] = []
-    for pid in problems:
-        open_v = [f"{pid}-{k}" for k in range(1, 6) if f"{pid}-{k}" not in solved_versions]
+    entries = (
+        [(pid, list(versions)) for pid, versions in catalog.items()]
+        if catalog is not None
+        else [(pid, [f"{pid}-{k}" for k in range(1, 6)]) for pid in problems]
+    )
+    for pid, all_versions in entries:
+        open_v = [v for v in all_versions if v not in solved_versions]
         if not open_v:
             continue
         states.append(
@@ -142,12 +156,12 @@ def plan_next_allocations(
         # 1) Untouched / low-attempt exploration bonus: 3.0 / (1 + attempts)
         # 2) More open versions remaining: 0.4 * len(open_versions)
         # 3) Slight boost for problems that have shown positive yield: 0.25 * (hits / (1 + attempts))
-        def _score(s: ProblemBudgetState) -> tuple[float, int, int]:
+        def _score(s: ProblemBudgetState) -> tuple[float, int, tuple[int, int, str]]:
             att = virtual_attempts[s.problem_id]
             explore = 3.0 / (1 + att)
             remaining_bonus = 0.4 * len(s.open_versions)
             yield_bonus = 0.25 * (s.recent_hits / (1 + att))
-            return (explore + remaining_bonus + yield_bonus, len(s.open_versions), -int(s.problem_id))
+            return (explore + remaining_bonus + yield_bonus, len(s.open_versions), _problem_tie_key(s.problem_id))
 
         chosen = max(states, key=_score)
         idx = version_cursor[chosen.problem_id] % len(chosen.open_versions)

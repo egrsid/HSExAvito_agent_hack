@@ -61,8 +61,13 @@ def database(work):
         yield db
 
 
-def save_candidate(work, version, data, kind, evidence):
-    if version not in VERSIONS or not data:
+def save_candidate(work, version, data, kind, evidence, *, allowed_versions=VERSIONS):
+    if not data or not isinstance(version, str) or not version:
+        raise ValueError("Неверная версия или пустой вход")
+    if allowed_versions is not None:
+        if version not in allowed_versions:
+            raise ValueError("Неверная версия или пустой вход")
+    elif any(sep in version for sep in ("/", "\\", "\x00")) or version in {".", ".."} or ".." in version:
         raise ValueError("Неверная версия или пустой вход")
     sha256 = digest(data)
     relative = Path("candidates") / sha256 / f"{version}.in"
