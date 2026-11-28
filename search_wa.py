@@ -105,7 +105,9 @@ def review_case(directory, data, runner, work, *, versions=None):
             observations[version] = result.issue
             continue
         if result.code != 0:
-            observations[version] = f"RE, код выхода {result.code}"
+            evidence = f"RE, код выхода {result.code}"
+            path = save_candidate(work, version, data, "RE", evidence)
+            observations[version] = f"RE, {path}"
             continue
         if checker is not None:
             checked = checker(input_text, reference_output, result.stdout.decode("utf-8", errors="replace"))
@@ -133,7 +135,7 @@ def attempt_summary(report):
         "cases": [
             {"explanation": case["explanation"], "issue": case.get("issue"),
              "wa": [version for version, note in case.get("versions", {}).items()
-                    if note.startswith("WA, ")]}
+                    if note.startswith(("WA, ", "RE, "))]}
             for case in report["cases"]
         ],
     }
@@ -193,7 +195,7 @@ def main():
                     entry["versions"] = review_case(directory, data, runner, args.work)
                     checked += 1
                     for version, observation in entry["versions"].items():
-                        if observation.startswith("WA, ") and version not in known:
+                        if observation.startswith(("WA, ", "RE, ")) and version not in known:
                             found.add(version)
                             if first_wa is None:
                                 first_wa = round(monotonic() - started, 3)

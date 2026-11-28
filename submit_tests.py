@@ -149,7 +149,9 @@ class Client:
         try:
             return json.loads(result.stdout)
         except ValueError as error:
-            raise ValueError(f"Клиент не вернул JSON для {command}, код {result.returncode}") from error
+            details = (result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip()
+            suffix = f": {details}" if details else ""
+            raise ValueError(f"Клиент не вернул JSON для {command}, код {result.returncode}{suffix}") from error
 
 
 def status_value(value):

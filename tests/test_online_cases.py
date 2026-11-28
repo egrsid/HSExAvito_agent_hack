@@ -1,15 +1,19 @@
 import re
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from countertests import Result, database, save_candidate
+from countertests import ROOT, Result, Runner, database, save_candidate
 from harness.input_gate import validate_contest_candidate
 from harness.judge_state import store_credited
 from harness.strategies.online_cases import GENERATOR_VERSION, generate_cases
-from seed_cases import seed
+from search_wa import review_case
+from seed_cases import parallel_edge_overflow, problem8_backup_cases, seed
 from submit_tests import pack
+
+CXX_AVAILABLE = any(shutil.which(name) for name in ("g++", "clang++", "c++"))
 
 
 class OnlineCaseTests(unittest.TestCase):
@@ -138,6 +142,40 @@ class SeedIntegrationTests(unittest.TestCase):
 
             with ZipFile(output) as archive:
                 self.assertEqual(archive.read("2-4.in"), shortest.read_bytes())
+
+    def test_review_case_and_seed_save_re_candidates(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            versions = {f"{task}-{number}" for task in range(1, 11) for number in range(1, 6)}
+            store_credited(work, versions - {"8-3"})
+            with (
+                patch("search_wa.solution", side_effect=lambda _directory, version: version),
+                patch("seed_cases.Runner") as runner,
+            ):
+                runner.return_value.run.side_effect = lambda name, data: Result(
+                    stdout=b"0\n" if name == "8-correct" or b"2 100000" not in data else b"",
+                    code=0 if name == "8-correct" or b"2 100000" not in data else -11,
+                )
+                report = seed(Path("problems"), work, seed_value=27, limit=0)
+            self.assertEqual(report[8]["found"], ["8-3"])
+            self.assertEqual(report[8]["without_new_wa"], [])
+            with database(work) as db:
+                rows = db.execute("SELECT version, kind FROM candidates").fetchall()
+                self.assertEqual([(row["version"], row["kind"]) for row in rows], [("8-3", "RE")])
+
+    def test_problem8_overflow_cases_are_valid(self):
+        cases = {"parallel": parallel_edge_overflow(), **problem8_backup_cases()}
+        for name, data in cases.items():
+            with self.subTest(case=name):
+                validate_contest_candidate(8, data)
+
+    @unittest.skipUnless(CXX_AVAILABLE, "C++ compiler required")
+    def test_problem8_3_fails_on_parallel_edge_overflow(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            data = parallel_edge_overflow()
+            observations = review_case(ROOT / "problems" / "8", data, Runner(work), work, versions=[3])
+            self.assertTrue(observations["8-3"].startswith(("WA, ", "RE, ")), observations["8-3"])
 
 
 if __name__ == "__main__":

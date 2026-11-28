@@ -1,6 +1,6 @@
 """Воспроизводимые входы из брифа и небольшие серии по его семействам."""
 
-from itertools import chain, product
+from itertools import chain, product, repeat
 from random import Random
 
 from countertests import VERSIONS, Runner, database, digest
@@ -68,13 +68,43 @@ def polygons():
                 yield lines(f"{len(shape)} {x} {y}", *(f"{a} {b}" for a, b in order))
 
 
+def parallel_edge_overflow():
+    """Valid N=2, M=10^5 graph overflowing 8-3's edgeB[10002] by ~360 KB without blowing up N^2 variants."""
+    return lines("2 100000", *repeat("1 2", 100_000), "1 2")
+
+
+def problem8_backup_cases():
+    """Alternative valid M=10^5 topologies for 8-3 across GCC/Clang .bss and heap layouts."""
+    path_chord = lines(
+        "100000 100000",
+        *(f"{i} {i + 1}" for i in range(1, 100_000)),
+        "1 3",
+        "1 100000",
+    )
+    rng = Random(42)
+    edges = [(i, i + 1) for i in range(1, 50_000)]
+    for _ in range(50_001):
+        edges.append((1, 2) if rng.randrange(2) else (rng.randint(1, 10_000), rng.randint(1, 50_000)))
+    edges = [(u, v if u != v else (u % 50_000) + 1) for u, v in edges]
+    rng.shuffle(edges)
+    shuffled_realloc = lines(
+        "50000 100000",
+        *(f"{u} {v}" for u, v in edges),
+        "1 50000",
+    )
+    return {
+        "path_chord": path_chord,
+        "shuffled_realloc": shuffled_realloc,
+    }
+
+
 def seed(problems, work, compiler=None, *, seed_value=DEFAULT_SEED, limit=DEFAULT_LIMIT):
     if limit < 0:
         raise ValueError("Число входов должно быть неотрицательным")
     runner = Runner(work, compiler=compiler)
     with database(work) as db:
         credited = credited_versions(db)
-        known = {tuple(row) for row in db.execute("SELECT version, sha256 FROM candidates WHERE kind = 'WA'")}
+        known = {tuple(row) for row in db.execute("SELECT version, sha256 FROM candidates WHERE kind IN ('WA', 'RE')")}
     tasks = {
         1: (lines("2 1 2 1 2"), lines("301 1 301 1 1"), lines("2 2 2 1 2")),
         2: (lines(a, b) for a, b in product(range(1, 9), repeat=2)),
@@ -93,7 +123,7 @@ def seed(problems, work, compiler=None, *, seed_value=DEFAULT_SEED, limit=DEFAUL
         ),
         6: cards(),
         7: tournaments(),
-        8: (lines("3 2", "1 2", "2 3", "3 1"),),
+        8: (lines("3 2", "1 2", "2 3", "3 1"), parallel_edge_overflow()),
         9: (lines(1, 1000000016000000064),),
         10: polygons(),
     }
@@ -127,7 +157,7 @@ def seed(problems, work, compiler=None, *, seed_value=DEFAULT_SEED, limit=DEFAUL
                     break
                 continue
             for version, result in observations.items():
-                if result.startswith("WA, "):
+                if result.startswith(("WA, ", "RE, ")):
                     if (version, sha256) not in known:
                         found.add(version)
                 elif result.startswith(("Ошибка сборки", "Компилятор C++")):

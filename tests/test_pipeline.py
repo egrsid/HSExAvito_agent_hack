@@ -376,6 +376,16 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(strategy.call_count, 4)
             self.assertEqual([request.args[0] for request in plan.call_args_list], [set(), set()])
 
+    def test_client_surfaces_stderr_when_subprocess_returns_non_json(self):
+        client = Client(Path("judge_client.py"), None)
+        completed = SimpleNamespace(returncode=1, stdout=b"", stderr=b"TimeoutError: timed out\n")
+        with (
+            patch.dict("os.environ", {"HACK_TOKEN": "token"}, clear=False),
+            patch("submit_tests.subprocess.run", return_value=completed),
+            self.assertRaisesRegex(ValueError, "TimeoutError: timed out"),
+        ):
+            client.call("submit", Path("8-3.in"))
+
 
 if __name__ == "__main__":
     unittest.main()
