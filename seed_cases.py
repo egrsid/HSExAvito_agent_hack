@@ -1,15 +1,18 @@
 """Воспроизводимые входы из брифа и небольшие серии по его семействам."""
 
-from itertools import product
+from itertools import chain, product
 from random import Random
 
-from countertests import Runner, database
+from countertests import VERSIONS, Runner, database, digest
 from harness.input_gate import InputBudgetExceeded
+from harness.judge_state import credited_versions
+from harness.strategies.mutations import tournament_scores
+from harness.strategies.online_cases import GENERATOR_VERSION, generate_cases, lines
 from search_wa import review_case
 
-
-def lines(*rows):
-    return ("\n".join(str(row) for row in rows) + "\n").encode("ascii")
+DEFAULT_SEED = 27
+DEFAULT_LIMIT = 32
+ONLINE_PROBLEMS = frozenset({2, 3, 6, 7, 8, 10})
 
 
 def knapsack():
@@ -37,13 +40,9 @@ def cards():
 def tournaments():
     seen = set()
     for count in (2, 3, 4):
-        pairs = [(a, b) for a in range(count) for b in range(a + 1, count)]
-        for results in product((0, 1, 2), repeat=len(pairs)):
-            scores = [0] * count
-            for (a, b), points in zip(pairs, results):
-                scores[a] += points
-                scores[b] += 2 - points
-            ordered = tuple(sorted(scores, reverse=True))
+        pair_count = count * (count - 1) // 2
+        for results in product((0, 1, 2), repeat=pair_count):
+            ordered = tournament_scores(count, results)
             if ordered not in seen:
                 seen.add(ordered)
                 yield lines(count, " ".join(map(str, ordered)))
@@ -69,58 +68,74 @@ def polygons():
                 yield lines(f"{len(shape)} {x} {y}", *(f"{a} {b}" for a, b in order))
 
 
-def seed(problems, work, compiler=None):
+def seed(problems, work, compiler=None, *, seed_value=DEFAULT_SEED, limit=DEFAULT_LIMIT):
+    if limit < 0:
+        raise ValueError("Число входов должно быть неотрицательным")
     runner = Runner(work, compiler=compiler)
     with database(work) as db:
-        known = {row[0] for row in db.execute("SELECT DISTINCT version FROM candidates WHERE kind = 'WA'")}
+        credited = credited_versions(db)
+        known = {tuple(row) for row in db.execute("SELECT version, sha256 FROM candidates WHERE kind = 'WA'")}
     tasks = {
-        1: (range(1, 6), (lines("2 1 2 1 2"), lines("301 1 301 1 1"), lines("2 2 2 1 2"))),
-        2: ((1, 2, 3), (lines(a, b) for a, b in product(range(1, 9), repeat=2))),
-        3: ((1,), (lines(8, *("a" * index for index in range(1, 9)), 4, "5 5 1 8"),)),
-        4: (range(1, 6), knapsack()),
-        5: (range(1, 6), (
+        1: (lines("2 1 2 1 2"), lines("301 1 301 1 1"), lines("2 2 2 1 2")),
+        2: (lines(a, b) for a, b in product(range(1, 9), repeat=2)),
+        3: (lines(8, *("a" * index for index in range(1, 9)), 4, "5 5 1 8"),),
+        4: knapsack(),
+        5: (
             lines(1, "0 0 0 0"), lines(1, "23 0 2 0"),
             lines(1, "10 5 10 20"), lines(1, "10 20 10 5"),
             lines(2, "22 0 2 0", "1 0 3 0"),
             lines(3, "22 0 5 0", "23 0 4 0", "1 0 3 0"),
-            lines(2, "9 0 17 0", "10 30 18 15"), lines(2, "14 0 18 0", "10 0 14 1"),
+            lines(2, "9 0 17 0", "10 30 18 15"),
+            lines(2, "14 0 18 0", "10 0 14 1"),
             lines(2, "9 0 10 0", "10 0 11 0"), lines(2, "22 0 4 0", "23 0 2 0"),
             lines(3, "1 0 23 0", "12 0 12 0", "22 0 2 0"),
             lines(2, "9 30 14 0", "14 15 21 0"),
-        )),
-        6: ((1, 2, 3, 5), cards()),
-        7: ((1, 2, 3), tournaments()),
-        8: ((1,), (lines("3 2", "1 2", "2 3", "3 1"),)),
-        9: ((1, 2, 4), (lines(1, 1000000016000000064),)),
-        10: ((2, 3, 4), polygons()),
+        ),
+        6: cards(),
+        7: tournaments(),
+        8: (lines("3 2", "1 2", "2 3", "3 1"),),
+        9: (lines(1, 1000000016000000064),),
+        10: polygons(),
     }
     report = {}
-    for task, (targets, cases) in tasks.items():
-        remaining = {number for number in targets if f"{task}-{number}" not in known}
-        found, issues = [], set()
+    for task, cases in tasks.items():
+        prefix = f"{task}-"
+        open_versions = [version for version in VERSIONS if version.startswith(prefix) and version not in credited]
+        available = [int(version.removeprefix(prefix)) for version in open_versions]
+        found, issues, seen = set(), set(), set()
         checked = 0
+        entry = {}
+        if task in ONLINE_PROBLEMS:
+            cases = chain(cases, generate_cases(str(task), seed=seed_value, limit=limit))
+            entry["generator"] = {"version": GENERATOR_VERSION, "seed": seed_value, "limit": limit}
         for data in cases:
-            if not remaining:
+            if not available:
                 break
+            sha256 = digest(data)
+            if sha256 in seen:
+                continue
+            seen.add(sha256)
             try:
-                observations = review_case(
-                    problems / str(task), data, runner, work,
-                    versions=sorted(remaining),
-                )
+                observations = review_case(problems / str(task), data, runner, work, versions=available)
                 checked += 1
             except InputBudgetExceeded as error:
                 issues.add(f"skipped_budget: {error}")
                 continue
             except (ValueError, OSError) as error:
                 issues.add(str(error))
-                break
+                if str(error).startswith(("Ошибка сборки", "Компилятор C++")):
+                    break
+                continue
             for version, result in observations.items():
                 if result.startswith("WA, "):
-                    found.append(version)
-                    remaining.remove(int(version.split("-")[1]))
+                    if (version, sha256) not in known:
+                        found.add(version)
                 elif result.startswith(("Ошибка сборки", "Компилятор C++")):
                     issues.add(result)
-                    remaining.remove(int(version.split("-")[1]))
-        report[task] = {"checked": checked, "found": found, "issues": sorted(issues),
-                        "without_new_wa": [f"{task}-{n}" for n in sorted(remaining)]}
+                    available.remove(int(version.removeprefix(prefix)))
+                elif result not in {"Допустимый ответ", "Совпало с эталоном"}:
+                    issues.add(f"{version}: {result}")
+        entry.update(checked=checked, found=sorted(found), issues=sorted(issues),
+                     without_new_wa=[version for version in open_versions if version not in found])
+        report[task] = entry
     return report

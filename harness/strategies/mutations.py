@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import combinations
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,14 @@ def apply_mutations(problem_id: str | int, input_text: str) -> list[MutatedCase]
 
 # --- Strategy 5: Constructive valid tournament generator for larger K (5..12) ---
 
+def tournament_scores(count: int, results: Iterable[int]) -> tuple[int, ...]:
+    scores = [0] * count
+    for (a, b), points in zip(combinations(range(count), 2), results):
+        scores[a] += points
+        scores[b] += 2 - points
+    return tuple(sorted(scores, reverse=True))
+
+
 def generate_valid_tournaments(
     sizes: tuple[int, ...] = (5, 6, 7, 8),
     per_size: int = 25,
@@ -182,13 +192,9 @@ def generate_valid_tournaments(
         added = 0
         while added < per_size and attempts < per_size * 10:
             attempts += 1
-            scores = [0] * k
-            for i in range(k):
-                for j in range(i + 1, k):
-                    res = rng.choice((0, 1, 2))
-                    scores[i] += res
-                    scores[j] += 2 - res
-            ordered = tuple(sorted(scores, reverse=True))
+            pair_count = k * (k - 1) // 2
+            outcomes = (rng.choice((0, 1, 2)) for _ in range(pair_count))
+            ordered = tournament_scores(k, outcomes)
             key = (k, ordered)
             if key not in seen:
                 seen.add(key)

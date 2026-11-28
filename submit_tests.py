@@ -92,12 +92,13 @@ def pack(work, output, paths, limit):
         rows = db.execute("SELECT version, sha256, path FROM candidates ORDER BY id").fetchall()
     confirmed = {(row["version"], row["sha256"]) for row in rows}
     if not paths:
-        selected = {}
+        eligible = {}
         for row in rows:
             version = row["version"]
             if not candidate_block_reason(version, row["sha256"], credited, blocked):
-                selected.setdefault(version, work / row["path"])
-        paths = list(selected.values())[:limit]
+                eligible.setdefault(version, []).append(work / row["path"])
+        paths = [min(candidates, key=lambda path: path.stat().st_size)
+                 for candidates in list(eligible.values())[:limit]]
     buffer = io.BytesIO()
     seen = []
     with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
@@ -375,6 +376,10 @@ def main():
         setup = commands.add_parser(name)
         setup.add_argument("--problems", type=Path, default=ROOT / "problems")
         setup.add_argument("--cxx")
+    from seed_cases import DEFAULT_LIMIT, DEFAULT_SEED
+
+    setup.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    setup.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="Число новых входов на профиль")
     packing = commands.add_parser("pack")
     packing.add_argument("output", type=Path)
     packing.add_argument("files", nargs="*", type=Path)
@@ -397,7 +402,7 @@ def main():
             result = {"file": str(confirm_first(args.work, args.problems, args.cxx))}
         elif args.command == "seed":
             from seed_cases import seed
-            result = seed(args.problems, args.work, args.cxx)
+            result = seed(args.problems, args.work, args.cxx, seed_value=args.seed, limit=args.limit)
         elif args.command == "pack":
             if not 1 <= args.limit <= len(VERSIONS):
                 raise ValueError("--limit должен быть от 1 до 50")
