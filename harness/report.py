@@ -403,9 +403,13 @@ def run_autonomous_pipeline(
 
         # Phase 3: Qwen Generator Synthesis (or raw baseline)
         if mode in {"full", "baseline-raw"} and monotonic() < task_deadline:
-            for vid in version_ids:
-                if outcomes[vid].status == "hacked" or monotonic() >= task_deadline:
+            pending_vids = [vid for vid in version_ids if outcomes[vid].status != "hacked"]
+            for idx_v, vid in enumerate(pending_vids):
+                now = monotonic()
+                if outcomes[vid].status == "hacked" or now >= task_deadline:
                     continue
+                rem_versions = max(1, len(pending_vids) - idx_v)
+                version_deadline = now + (task_deadline - now) / rem_versions
                 open_v = [v for v, o in outcomes.items() if o.status != "hacked"]
                 if mode == "baseline-raw":
                     found = _run_raw_baseline(
@@ -418,7 +422,7 @@ def run_autonomous_pipeline(
                         runner,
                         open_v,
                         budget,
-                        deadline=task_deadline,
+                        deadline=version_deadline,
                         raw_reply=(raw_replies or {}).get(vid),
                     )
                     for hv, (hdata, hverdict, hreason) in found.items():
@@ -444,7 +448,7 @@ def run_autonomous_pipeline(
                         worker=worker,
                         max_iterations=max_synth_iters,
                         seed=seed,
-                        deadline=task_deadline,
+                        deadline=version_deadline,
                         raw_replies=(synth_replies or {}).get(vid),
                     )
                     for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():

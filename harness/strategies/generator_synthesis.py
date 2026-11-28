@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import re
+from time import monotonic
 from typing import Any
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
@@ -15,17 +18,66 @@ from harness.task_profile import TaskProfile
 
 GENERATOR_SYSTEM_PROMPT = (
     "Ты эксперт по поиску ошибок в олимпиадных решениях. По условию, эталону, исходнику версии "
-    "и статической карточке улик напиши короткий Python-генератор тестов (20-35 строк), "
+    "и статической карточке улик напиши короткий Python-генератор тестов (15-40 строк), "
     "который построит допустимые входы для поломки версии (WA, RE или TLE).\n"
-    "Верни ТОЛЬКО JSON вида:\n"
-    '{"hypothesis":"что и почему сломается","expected_verdict":"WA|RE|TLE",'
-    '"scale_tag":1000,'
-    '"generator_py":"def generate(rng):\\n    return [\'...\', ...]"}\n'
+    "Верни ТОЛЬКО краткий JSON с гипотезой и блок ```python с функцией generate(rng):\n"
+    '{"hypothesis":"что и почему сломается","expected_verdict":"WA|RE|TLE"}\n'
+    "```python\n"
+    "def generate(rng):\n"
+    "    return ['...']\n"
+    "```\n"
     "Правила:\n"
-    "1) generate(rng) получает random.Random и возвращает список 10-30 допустимых входных строк.\n"
-    "2) Для TLE/RE генерируй нарастающие размеры в пределах ограничений условия (например от малых к максимуму).\n"
-    "3) Запрещены os, subprocess, socket, pathlib, urllib, open/eval/exec."
+    "1) generate(rng) получает stdlib random.Random (НЕ numpy: используй randint/choice/shuffle) "
+    "и возвращает список 5-25 строк, где КАЖДЫЙ элемент — это ОДИН ПОЛНЫЙ допустимый вход (строки теста разделены '\\n').\n"
+    "2) Для TLE/RE генерируй нарастающие размеры до максимума из условия.\n"
+    "3) Для HASH_MOD_COLLISION подбери в Python циклом (по случайным строкам длины 6-8 за ~1500 попыток) пару разных строк с одинаковым хэшем и вставь их в небольшой валидный тест с запросом, зависящим от сравнения/префикса.\n"
+    "4) Запрещены os, subprocess, socket, pathlib, urllib, open/eval/exec."
 )
+
+_PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_generator_reply(raw: dict[str, Any]) -> tuple[dict[str, Any], QwenUsage]:
+    try:
+        parsed, usage = extract_json_content(raw)
+        if parsed.get("generator_py") or parsed.get("cases"):
+            return parsed, usage
+    except Exception:
+        parsed = {}
+        usage = QwenUsage.from_dict(raw.get("usage") if isinstance(raw, dict) else None)
+
+    content = ""
+    if isinstance(raw, dict) and "choices" in raw:
+        msg = raw["choices"][0]["message"]["content"]
+        if isinstance(msg, str):
+            content = msg
+    for match in _PY_FENCE_RE.finditer(content):
+        code = match.group(1).strip()
+        if "def generate" in code:
+            prefix = content[: match.start()].strip()
+            meta = dict(parsed)
+            if not meta and prefix:
+                for jm in _JSON_FENCE_RE.finditer(prefix):
+                    try:
+                        obj = json.loads(jm.group(1).strip())
+                        if isinstance(obj, dict):
+                            meta = obj
+                            break
+                    except Exception:
+                        pass
+                if not meta and "{" in prefix and "}" in prefix:
+                    try:
+                        obj = json.loads(prefix[prefix.find("{") : prefix.rfind("}") + 1])
+                        if isinstance(obj, dict):
+                            meta = obj
+                    except Exception:
+                        pass
+            meta["generator_py"] = code
+            return meta, usage
+    if parsed:
+        return parsed, usage
+    return extract_json_content(raw)
 
 
 @dataclass
@@ -127,6 +179,8 @@ def run_generator_synthesis(
     for idx in range(max_iterations):
         if target_version in result.hacked_inputs:
             break
+        if deadline is not None and monotonic() >= deadline:
+            break
         user_payload: dict[str, Any] = {
             "problem_id": problem_id,
             "target_version": target_version,
@@ -153,10 +207,17 @@ def run_generator_synthesis(
                     break
             else:
                 reservation = None
-            raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048)
+            try:
+                raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048)
+            except Exception as exc:  # noqa: BLE001
+                if reservation is not None:
+                    budget.reconcile(reservation, None)
+                result.iterations.append(SynthesisIteration(idx + 1, "", "", 0, 0, error=f"API error: {exc}"))
+                history_notes.append({"iteration": idx + 1, "error": str(exc)})
+                continue
 
         try:
-            parsed, usage = extract_json_content(raw)
+            parsed, usage = _parse_generator_reply(raw)
         except Exception as exc:  # noqa: BLE001
             if raw_replies is None and budget is not None and reservation is not None:
                 budget.reconcile(reservation, None)
@@ -181,14 +242,25 @@ def run_generator_synthesis(
             continue
 
         valid_inputs: list[bytes] = []
+        validation_errors: list[str] = []
         for raw_case in raw_cases[:40]:
             text = raw_case.strip() + "\n"
             data = text.encode("utf-8")
             try:
                 validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-            except (InputBudgetExceeded, ValueError):
+            except (InputBudgetExceeded, ValueError) as exc:
+                if len(validation_errors) < 2:
+                    validation_errors.append(f"{type(exc).__name__}: {exc}")
                 continue
             valid_inputs.append(data)
+
+        if not valid_inputs and len(raw_cases) >= 2 and all("\n" not in c for c in raw_cases):
+            joined_data = ("\n".join(c.strip() for c in raw_cases if c.strip()) + "\n").encode("utf-8")
+            try:
+                validate_candidate(joined_data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+                valid_inputs.append(joined_data)
+            except (InputBudgetExceeded, ValueError):
+                pass
 
         slope_samples: list[tuple[int, float, float]] = []
         round_hacked: list[str] = []
@@ -224,7 +296,13 @@ def run_generator_synthesis(
                 cpu_slope=slope,
             )
         )
-        if slope.should_scale_to_max:
+        if not valid_inputs:
+            err_hint = "; ".join(validation_errors) if validation_errors else "no non-empty test strings"
+            feedback = (
+                f"0 of {len(raw_cases)} generated cases passed input validation ({err_hint}). "
+                "Remember: each returned list item must be one complete multiline test input string."
+            )
+        elif slope.should_scale_to_max:
             feedback = (
                 f"CPU slope positive: variant reached {slope.max_ratio:.1f}x slower than reference "
                 f"(cand={slope.max_cand_cpu:.4f}s vs ref={slope.max_ref_cpu:.4f}s). "
@@ -233,7 +311,7 @@ def run_generator_synthesis(
         else:
             feedback = (
                 f"Tested {len(valid_inputs)} valid cases, target matched reference "
-                f"(max_cand_cpu={slope.max_cand_cpu:.4f}s). Choose a different suspect signal."
+                f"(max_cand_cpu={slope.max_cand_cpu:.4f}s). Choose a different suspect signal or tighten construction."
             )
         history_notes.append(
             {

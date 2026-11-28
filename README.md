@@ -40,7 +40,7 @@ python -B submit_tests.py submit work/demo-batch.zip --fixture fixtures/judge_ba
 ```sh
 contest_fixtures="$(pwd)"
 git archive HEAD | docker run --rm --init -i --pull=never --network none \
-    --read-only --tmpfs /repo:exec --tmpfs /tmp \
+    --read-only --tmpfs /repo:exec --tmpfs /tmp:exec \
     --mount "type=bind,src=$contest_fixtures/problems,dst=/fixtures/problems,readonly" \
     --workdir /repo python:3.12-bookworm sh -ec '
       tar -xf -

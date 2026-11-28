@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from dataclasses import dataclass
+from time import sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -51,12 +53,17 @@ def extract_json_content(raw_reply: dict[str, Any]) -> tuple[dict[str, Any], Qwe
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
-            # Fallback: extract first JSON object from surrounding prose or fenced block
+            # Fallback: decode first valid JSON object even with surrounding prose or trailing blocks
             start = text.find("{")
-            end = text.rfind("}")
-            if start == -1 or end == -1 or end <= start:
+            if start == -1:
                 raise
-            parsed = json.loads(text[start : end + 1])
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(text, start)
+            except json.JSONDecodeError:
+                end = text.rfind("}")
+                if end <= start:
+                    raise
+                parsed = json.loads(text[start : end + 1])
     else:
         parsed = raw_reply
 
@@ -99,11 +106,18 @@ def call_qwen(
             "Content-Type": "application/json",
         },
     )
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            return json.load(resp)
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise ValueError(f"Qwen HTTP {exc.code}: {body}") from exc
-    except URLError as exc:
-        raise ValueError(f"Failed to reach Qwen API: {exc.reason}") from exc
+    for attempt in range(2):
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+            if exc.code >= 500 and attempt == 0:
+                sleep(1.0)
+                continue
+            raise ValueError(f"Qwen HTTP {exc.code}: {body}") from exc
+        except (URLError, http.client.HTTPException, OSError) as exc:
+            if attempt == 0:
+                sleep(1.0)
+                continue
+            raise ValueError(f"Failed to reach Qwen API: {exc}") from exc

@@ -69,8 +69,15 @@ try:
     elif entrypoint == "generate":
         import random
         rng = random.Random(int(payload.get("seed", 27)))
-        raw_cases = list(fn(rng))
-        val = {"cases": [str(item) for item in raw_cases]}
+        res = fn(rng)
+        if isinstance(res, str):
+            raw_cases = [res]
+        else:
+            raw_cases = [
+                "\n".join(map(str, item)) if isinstance(item, (list, tuple)) else str(item)
+                for item in res
+            ]
+        val = {"cases": raw_cases}
     else:
         raise ValueError(f"Unknown entrypoint: {entrypoint}")
     sys.stdout.write(json.dumps({"ok": True, "value": val}, ensure_ascii=False))

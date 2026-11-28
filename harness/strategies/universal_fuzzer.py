@@ -258,7 +258,7 @@ def _graph_cases(samples: list[bytes], card: SuspectCard) -> Iterator[bytes]:
         yield ("\n".join(["2 100000", *repeat("1 2", 100_000), "1 2"]) + "\n").encode("ascii")
 
     # Layered diamond chain kills unvisited shortest-path traversal (2^k blowup)
-    for diamonds in (4, 15, 22):
+    for diamonds in (4, 15, 24):
         edges: list[str] = []
         for idx in range(diamonds):
             base = 1 + 3 * idx
@@ -268,8 +268,9 @@ def _graph_cases(samples: list[bytes], card: SuspectCard) -> Iterator[bytes]:
         yield ("\n".join([f"{n_v} {len(edges)}", *edges, f"1 {n_v}"]) + "\n").encode("ascii")
 
     if {"QUADRATIC_ALLOCATION", "HIGHER_LOOP_DEPTH"} & signal_codes:
-        edges = [f"{i} {i + 1}" for i in range(1, 40_000)]
-        yield ("\n".join(["40000 39999", *edges, "1 40000"]) + "\n").encode("ascii")
+        for n_path in (40_000, 100_000):
+            edges = [f"{i} {i + 1}" for i in range(1, n_path)]
+            yield ("\n".join([f"{n_path} {n_path - 1}", *edges, f"1 {n_path}"]) + "\n").encode("ascii")
 
     for s in samples[:1]:
         for mut in apply_mutations("8", s.decode("utf-8", errors="replace")):
@@ -300,10 +301,11 @@ def _string_list_cases(card: SuspectCard) -> Iterator[bytes]:
 
     if any(s.code == "HIGHER_LOOP_DEPTH" for s in card.signals):
         long_names = [
-            "a" * 1995 + f"{ascii_lowercase[(i // 676) % 26]}{ascii_lowercase[(i // 26) % 26]}{ascii_lowercase[i % 26]}"
-            for i in range(950)
+            "a" * 1997 + f"{ascii_lowercase[(i // 676) % 26]}{ascii_lowercase[(i // 26) % 26]}{ascii_lowercase[i % 26]}"
+            for i in range(1000)
         ]
-        yield ("\n".join(["950", *long_names, "2", "1 950"]) + "\n").encode("ascii")
+        yield ("\n".join(["1000", *long_names, "10", " ".join(["1 500"] * 5)]) + "\n").encode("ascii")
+        yield ("\n".join(["950", *long_names[:950], "2", "1 950"]) + "\n").encode("ascii")
 
 
 def _polygon_cases() -> Iterator[bytes]:
