@@ -9,7 +9,7 @@ from hashlib import sha256
 from itertools import chain
 from time import monotonic
 
-from harness.input_gate import validate_candidate
+from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner.runner import BatchEvaluation, ProblemRunner
 from harness.task_profile import TaskProfile
 
@@ -23,6 +23,15 @@ class Confirmation:
     data: bytes | None
     reason: str
     attempts: int = 0
+    status: str = "UNCONFIRMED"
+
+
+def _failure_status(verdict: str) -> str:
+    if verdict in {"INVALID_INPUT", "SKIPPED_BUDGET"}:
+        return verdict
+    if verdict in {"COMPILE_ERROR", "LAUNCH_ERROR", "ENVIRONMENT_ERROR"}:
+        return "ENVIRONMENT_ERROR"
+    return "UNCONFIRMED"
 
 
 def _reductions(profile: TaskProfile, data: bytes) -> Iterator[bytes]:
@@ -68,39 +77,56 @@ def confirm_counterexample(
     def expired() -> bool:
         return deadline is not None and monotonic() >= deadline
 
-    def verify(candidate: bytes) -> str | None:
+    def verify(candidate: bytes) -> Confirmation | None:
         nonlocal attempts
+
+        def failure(status: str, reason: str) -> Confirmation:
+            return Confirmation(None, reason, attempts, status)
+
+        def budget_failure() -> Confirmation:
+            return failure("SKIPPED_BUDGET", "Confirmation deadline exceeded")
+
         if expired():
-            return "Confirmation deadline exceeded"
+            return budget_failure()
         attempts += 1
         try:
             validate_candidate(candidate, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-            if expired():
-                return "Confirmation deadline exceeded"
+        except InputBudgetExceeded as exc:
+            return failure("SKIPPED_BUDGET", str(exc))
+        except ValueError as exc:
+            return failure("INVALID_INPUT", str(exc))
+        except Exception as exc:
+            return failure("VALIDATOR_ERROR", str(exc) or type(exc).__name__)
+        if expired():
+            return budget_failure()
+        try:
             result = evaluate(candidate, version_id, deadline)
         except (OSError, RuntimeError, ValueError) as exc:
-            return f"Confirmation could not reach a verdict: {exc or type(exc).__name__}"
+            return failure("ENVIRONMENT_ERROR", str(exc) or type(exc).__name__)
         if expired():
-            return "Confirmation deadline exceeded"
+            return budget_failure()
         if result.problem_id != profile.problem_id or result.input_bytes != len(candidate):
-            return "Evaluation does not match the problem profile or input"
+            return failure("ENVIRONMENT_ERROR", "Evaluation does not match the problem profile or input")
         if result.reference.verdict != "OK":
-            return f"Reference {result.reference.verdict}: {result.reference.reason}"
+            reference = result.reference
+            return failure(_failure_status(reference.verdict), f"Reference {reference.verdict}: {reference.reason}")
         observed = next((version for version in result.versions if version.version_id == version_id), None)
         if observed is None:
-            return f"Version {version_id} was not evaluated"
+            return failure("ENVIRONMENT_ERROR", f"Version {version_id} was not evaluated")
         if observed.verdict != verdict or not observed.is_hack:
-            return f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}"
-        return profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
+            return failure(_failure_status(observed.verdict),
+                           f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}")
+        issue = profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
+        return failure("UNCONFIRMED", issue) if issue is not None else None
 
     failure = verify(data)
     if failure is not None:
-        return Confirmation(None, failure, attempts)
+        return failure
     if verdict == "TLE":
-        return Confirmation(data, "Reproduced calibrated TLE", attempts)
+        return Confirmation(data, "Reproduced calibrated TLE", attempts, "CONFIRMED")
     failure = verify(data)
     if failure is not None:
-        return Confirmation(None, failure, attempts)
+        return failure
 
     best = data
     seen = {sha256(data).digest()}
@@ -125,7 +151,7 @@ def confirm_counterexample(
         if remaining <= 0 or expired():
             break
 
-    return Confirmation(best, f"Reproduced {verdict}; shortened from {len(data)} to {len(best)} bytes", attempts)
+    return Confirmation(best, f"Reproduced {verdict}; shortened from {len(data)} to {len(best)} bytes", attempts, "CONFIRMED")
 
 
 def confirm_with_runner(
@@ -148,3 +174,67 @@ def confirm_with_runner(
     return confirm_counterexample(
         profile, data, version_id, verdict, evaluate, deadline=deadline, max_trials=max_trials,
     )
+
+
+def main() -> int:
+    """Replay one saved candidate against a checked task profile."""
+    import argparse
+    import json
+    from pathlib import Path
+    from platform import platform
+
+    from harness.task_profile import load_declarative_profile, self_check
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("problems", type=Path)
+    parser.add_argument("version")
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--verdict", choices=("WA", "RE", "TLE"), default="WA")
+    parser.add_argument("--seconds", type=float, default=30)
+    parser.add_argument("--compiler", help="C++ compiler executable")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    problem, separator, version = args.version.partition("-")
+    if not separator or not version or not problem.isalnum() or not version.isalnum():
+        parser.error("version must have the form problem-version")
+    if not 0 < args.seconds < float("inf"):
+        parser.error("--seconds must be finite and positive")
+
+    deadline = monotonic() + args.seconds
+    digest = None
+    try:
+        data = args.candidate.read_bytes()
+        digest = sha256(data).hexdigest()
+        loaded = load_declarative_profile(args.problems / problem, problem)
+        if loaded is None:
+            result = Confirmation(None, "Task profile is missing", status="ENVIRONMENT_ERROR")
+        else:
+            profile, controls = loaded
+            issues = self_check(profile, controls, deadline=deadline)
+            if monotonic() >= deadline:
+                result = Confirmation(None, "Profile check deadline exceeded", status="SKIPPED_BUDGET")
+            elif issues:
+                result = Confirmation(None, "; ".join(issues), status="VALIDATOR_ERROR")
+            else:
+                runner = ProblemRunner(problems_dir=args.problems, compiler=args.compiler)
+                result = confirm_with_runner(runner, profile, data, args.version, args.verdict, deadline=deadline)
+        if result.data is not None:
+            args.output.write_bytes(result.data)
+    except (OSError, ValueError, RuntimeError) as exc:
+        result = Confirmation(None, str(exc), status="ENVIRONMENT_ERROR")
+    print(json.dumps({
+        "version_id": args.version,
+        "input_sha256": digest,
+        "verdict": args.verdict,
+        "environment": platform(),
+        "status": result.status,
+        "reason": result.reason,
+        "attempts": result.attempts,
+        "confirmed_sha256": sha256(result.data).hexdigest() if result.data is not None else None,
+        "output": str(args.output) if result.data is not None else None,
+    }, ensure_ascii=False))
+    return 0 if result.status == "CONFIRMED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

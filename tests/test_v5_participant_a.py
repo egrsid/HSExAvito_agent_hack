@@ -144,6 +144,24 @@ class ConfirmationAndBatch(unittest.TestCase):
         profile = replace(profile, unchecked_constraints=("connectivity",))
         self.assertIsNone(confirm_counterexample(profile, data, "X-1", "WA", evaluate).data)
 
+    def test_confirmation_reports_validation_environment_and_budget_failures(self) -> None:
+        checker = statement_header_checker("", "multiple", None, "either")
+        profile = TaskProfile("X", lambda _: None, checker)
+        reference = VersionEvaluation("X-correct", "correct", "cpp", "OK", 0, 0, 0, "")
+        candidate = VersionEvaluation("X-1", "1", "cpp", "COMPILE_ERROR", 0, 0, 0, "compiler failed")
+
+        def evaluate(data, version, deadline):
+            return BatchEvaluation("X", "", len(data), 2, reference, [candidate])
+
+        invalid = confirm_counterexample(profile, b"", "X-1", "WA", evaluate)
+        self.assertEqual(invalid.status, "INVALID_INPUT")
+        result = confirm_counterexample(profile, b"1", "X-1", "WA", evaluate)
+        self.assertEqual(result.status, "ENVIRONMENT_ERROR")
+        self.assertIn("compiler failed", result.reason)
+        budget = confirm_counterexample(profile, b"1", "X-1", "WA", evaluate, deadline=0)
+        self.assertEqual(budget.status, "SKIPPED_BUDGET")
+        self.assertEqual(budget.attempts, 0)
+
     def test_inconclusive_batch_entry_does_not_poison_neighbors_or_pass_control(self) -> None:
         source = (
             "def validate_input(text):\n"

@@ -100,3 +100,19 @@ python3 -B run_agent.py problems --work work/v3-zero-llm --mode zero-llm --token
 # Полный автономный режим для незнакомой папки задач финала (с Qwen)
 python3 -B run_agent.py path/to/final_problems --work work/v3-final --seconds 300 --token-budget 100000
 ```
+
+### Повторная проверка кандидата
+
+Запустите с каталогом задач, где рядом с исходниками лежит профиль задачи
+(`profile.json` или `rehearsal.json`).
+
+```sh
+python3 -m harness.confirmation problems_final 5-5 candidate.in \
+    --verdict WA --compiler g++ --seconds 30 --output confirmed.in
+```
+
+Команда выводит JSON со статусом, причиной и SHA-256 входа. При
+`CONFIRMED` в выходном файле сохраняется проверенный вход. Ошибки входа,
+валидатора и среды получают статусы `INVALID_INPUT`, `VALIDATOR_ERROR`
+и `ENVIRONMENT_ERROR` соответственно. `SKIPPED_BUDGET` означает, что
+повтор не успел завершиться в рамках бюджета.
