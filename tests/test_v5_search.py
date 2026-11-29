@@ -64,8 +64,10 @@ class SynthesisFeedbackTest(unittest.TestCase):
             })}}]}
 
         checked_messages = []
+        tried_seen = []
         def next_reply(_prompt, payload, **kwargs):
             checked_messages.extend(payload["previous_attempts"])
+            tried_seen.extend(payload.get("tried_families", []))
             return reply("equal to three", ["3\n"])
 
         with TemporaryDirectory() as tmp:
@@ -99,7 +101,32 @@ class SynthesisFeedbackTest(unittest.TestCase):
         self.assertEqual(first.iterations[0].to_dict()["checked_count"], 1)
         self.assertIn("20", checked_messages[0]["validation_errors"][0])
         self.assertEqual(checked_messages[0]["target_observations"][0]["verdict"], "OK")
+        self.assertEqual(tried_seen, ["integer boundary"])
         self.assertEqual(second.iterations[0].iteration, 2)
+
+    def test_repeated_family_triggers_switch_feedback(self):
+        def reply(cases):
+            return {"choices": [{"message": {"content": json.dumps({
+                "family": "same boundary", "hypothesis": "repeat", "cases": cases,
+            })}}]}
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "X"
+            directory.mkdir()
+            ref, var = "print(int(input()))\n", "n=int(input())\nprint(22 if n == 3 else n)\n"
+            for name, source in (("correct", ref), ("1", var)):
+                (directory / f"X-{name}.py").write_text(source, encoding="utf-8")
+            runner = ProblemRunner(root, cache_dir=root / "cache")
+            schema = InputSchema.from_config({"fields": [{"name": "x", "min": 1, "max": 3}]})
+            profile = TaskProfile("X", schema.validate, check_default_tokens, schema=schema)
+            card = analyze_variant(ref, var, "py")
+            res = run_generator_synthesis(
+                "X", "X-1", "Single integer", ref, var, card, profile, runner,
+                open_versions=["X-1"], max_iterations=2,
+                raw_replies=[reply(["1\n"]), reply(["2\n"])],
+            )
+        self.assertIn("already tested", res.iterations[1].feedback)
 
 
 class OpenFinalSearchTest(unittest.TestCase):
@@ -146,6 +173,36 @@ class OpenFinalSearchTest(unittest.TestCase):
                 self.assertEqual(results[vid]["verdict"], "WA")
                 self.assertEqual(Path(results[vid]["candidate"]).read_bytes(), b"0\n\n")
             self.assertEqual(results["1-1"]["sha256"], results["1-2"]["sha256"])
+
+    def test_open_final_generators_cover_extended_wa_boundaries_within_default_limit(self):
+        merge = list(final_search.generate_final_cases("1", seed=27, limit=12))
+        self.assertTrue(any(c.data.startswith(b"7\n") for c in merge))
+        self.assertTrue(any(c.data.startswith(b"4\n2 1 3 4") for c in merge))
+
+        radio = list(final_search.generate_final_cases("2", seed=27, limit=32))
+        radio_families = [c.family for c in radio]
+        self.assertIn("odd cycle", radio_families)
+        self.assertIn("full-range diagonal optimum", radio_families)
+        self.assertLess(radio_families.index("odd cycle"), radio_families.index("full-range diagonal optimum"))
+
+        seg = list(final_search.generate_final_cases("5", seed=27, limit=16))
+        seg_families = {c.family for c in seg}
+        self.assertIn("long-range mask cancellation", seg_families)
+        self.assertIn("prefix-xor bucket eviction", seg_families)
+
+    def test_next_hypothesis_skips_already_tried_families(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = root / "final" / "1"
+            task.mkdir(parents=True)
+            (task / "statement.md").write_text("# Сортировка слиянием\n", encoding="utf-8")
+            ref = "n = int(input())\nif n: print(*sorted(map(int, input().split())))\n"
+            for name in ("correct", "1"):
+                (task / f"1-{name}.py").write_text(ref, encoding="utf-8")
+            report = final_search.run_final_search(task.parent, root / "run", limit=2)
+            v1 = report["tasks"]["1"]["versions"]["1-1"]
+            self.assertEqual(v1["status"], "open")
+            self.assertNotIn(v1["next_hypothesis"], v1["tried_families"])
 
 
 if __name__ == "__main__":

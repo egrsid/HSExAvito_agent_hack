@@ -330,13 +330,16 @@ def run_generator_synthesis(
             break
         if deadline is not None and monotonic() >= deadline:
             break
+        history = (*previous, *result.iterations)
+        tried_families = list(dict.fromkeys(r.family for r in history if r.family))
         user_payload: dict[str, Any] = {
             "problem_id": problem_id,
             "target_version": target_version,
             "statement": statement,
             **source_context,
             "suspect_card": card.to_prompt_lines(),
-            "previous_attempts": [round_.to_dict() for round_ in (*previous, *result.iterations)[-3:]],
+            "tried_families": tried_families,
+            "previous_attempts": [round_.to_dict() for round_ in history[-3:]],
         }
 
         if raw_replies is not None:
@@ -448,6 +451,12 @@ def run_generator_synthesis(
             )
         elif target_version in round_hacked:
             feedback = "The target gave a candidate counterexample in this family."
+        elif family and family in tried_families:
+            feedback = (
+                f"Family {family!r} was already tested and produced no counterexample "
+                f"({checked_count}/{len(valid_inputs)} valid cases executed). "
+                "Switch to a different untested input family or suspect-diff hypothesis."
+            )
         else:
             feedback = (
                 f"Executed {checked_count} of {len(valid_inputs)} valid cases. Use the observed verdicts and "

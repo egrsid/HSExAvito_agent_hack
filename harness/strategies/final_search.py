@@ -30,14 +30,17 @@ def _rows(*rows) -> bytes:
 
 
 def _merge_cases(rng: Random):
-    for items in ((), (1,), (2, 1), (3, 1, 2), (4, 3, 2, 1), (5, 4, 3, 2, 1), (-1, 0, -1), (10**9, -10**9)):
+    for items in (
+        (), (1,), (2, 1), (3, 1, 2), (2, 1, 3, 4), (4, 3, 2, 1), (5, 4, 3, 2, 1),
+        (1, 2, 3, 4, 5, 6, 7), (7, 6, 5, 4, 3, 2, 1), (-1, 0, -1), (10**9, -10**9),
+    ):
         yield "merge sizes and order", _rows((len(items),), items)
+    for size in (6, 7, 8, 9, 15, 16, 17):
+        items = [rng.randint(-5, 5) for _ in range(size)]
+        yield "uneven merge boundaries", _rows((size,), items)
     for size in (2, 3, 4, 5):
         for items in product((-1, 0, 1), repeat=size):
             yield "small exhaustive arrays", _rows((size,), items)
-    for size in (7, 8, 9, 15, 16, 17):
-        items = [rng.randint(-5, 5) for _ in range(size)]
-        yield "uneven merge boundaries", _rows((size,), items)
 
 
 def _radio_cases(rng: Random):
@@ -54,6 +57,10 @@ def _radio_cases(rng: Random):
                 rows = [(scale * x + offset, scale * y + offset) for x, y in points]
                 rng.shuffle(rows)
                 yield family, _rows((len(rows),), *rows)
+    # Full coordinate range tests optimal R > 2000 and R > 10000 (up to 10000*sqrt(2) ~= 14142).
+    # Placed after small/medium patterns so 2-3 hits portable precision WA instead of ARM64 long-double RE.
+    yield "full-range diagonal optimum", _rows((3,), (-10000, -10000), (-10000, -9999), (10000, 10000))
+    yield "large-range collinear optimum", _rows((3,), (-10000, 0), (0, 0), (10000, 0))
     grid = list(product(range(-2, 3), repeat=2))
     for size in (3, 4, 5, 7, 9):
         for _ in range(6):
@@ -126,6 +133,12 @@ def _segment_cases(rng: Random):
     for items in special:
         yield "bit boundaries and repeated maxima", pack(items)
     yield "several arrays in one run", pack(*special)
+    # Long-range bit-cancellation gap (exceeds fixed local window heuristics like j <= i + 7500)
+    yield "long-range mask cancellation", pack((196608, 65536) + (0,) * 7500 + (65536,))
+    # Symmetric repeated-zero buffers test bounded prefix-XOR bucket eviction (e.g. last-3 slots)
+    yield "prefix-xor bucket eviction", pack(
+        (131072, 65536, 0, 0, 0, 0, 131072, 65536, 196608, 65536, 131072, 0, 0, 0, 0, 65536, 131072)
+    )
     for size in (2, 3, 4, 5):
         arrays = list(product(range(4), repeat=size))
         rng.shuffle(arrays)
@@ -235,6 +248,9 @@ def run_final_search(
             for version in evaluation.versions:
                 result = results[version.version_id]
                 result["checked"] += 1
+                tried = result.setdefault("tried_families", [])
+                if case.family not in tried:
+                    tried.append(case.family)
                 result.update(family=case.family, bytes=len(case.data), verdict=version.verdict, reason=version.reason)
                 if version.is_hack and version.verdict in {"WA", "RE"}:
                     digest = sha256(case.data).hexdigest()
@@ -248,10 +264,11 @@ def run_final_search(
         task_result["stop"] = "deadline" if monotonic() >= task_deadline else "completed_round"
         for result in results.values():
             if result["status"] == "open":
+                tried = set(result.get("tried_families") or ())
                 _, generator, _ = _TASKS[pid]
                 result["next_hypothesis"] = next(
-                    (family for family, _ in generator(Random(seed + 1)) if family != result.get("family")),
-                    "Try a different value at the suspect threshold",
+                    (family for family, _ in generator(Random(seed + 1)) if family not in tried),
+                    "Try a scaled resource/TLE stress family or a new suspect-threshold boundary",
                 )
 
     work.mkdir(parents=True, exist_ok=True)
