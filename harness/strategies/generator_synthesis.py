@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from difflib import unified_diff
+from hashlib import sha256
 import json
 import re
 from time import monotonic
@@ -28,7 +29,7 @@ GENERATOR_SYSTEM_PROMPT = (
     "с полными входами в cases. Если нужно масштабируемое семейство, верни краткий JSON и блок Python "
     "с функцией generate(rng), где размеры меняются вместе с данными. Не повторяй уже проверенные точки.\n"
     '{"family":"семейство входов","diff_analysis":"где расходятся reference и variant",'
-    '"hypothesis":"проверяемое допущение","expected_verdict":"WA|RE|TLE","cases":["полный вход"]}\n'
+    '"hypothesis":"проверяемое допущение","parameters":{"n":8},"expected_verdict":"WA|RE|TLE","cases":["полный вход"]}\n'
     "```python\n"
     "def generate(rng):\n"
     "    return ['...']\n"
@@ -110,6 +111,8 @@ class SynthesisIteration:
     validation_errors: list[str] = field(default_factory=list)
     target_observations: list[dict[str, Any]] = field(default_factory=list)
     feedback: str = ""
+    parameters: dict[str, Any] = field(default_factory=dict)
+    duplicate_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +130,8 @@ class SynthesisIteration:
             "validation_errors": self.validation_errors,
             "target_observations": self.target_observations,
             "feedback": self.feedback,
+            "parameters": self.parameters,
+            "duplicate_count": self.duplicate_count,
         }
 
 
@@ -137,6 +142,7 @@ class SynthesisResult:
     hacked_inputs: dict[str, tuple[bytes, str, str]] = field(default_factory=dict)  # vid -> (data, verdict, reason)
     iterations: list[SynthesisIteration] = field(default_factory=list)
     usage: QwenUsage = field(default_factory=QwenUsage)
+    provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _extract_cases(
@@ -289,10 +295,12 @@ def _record_smaller_hack(
     data: bytes,
     verdict: str,
     reason: str,
-) -> None:
+) -> bool:
     prev = hacked_inputs.get(version_id)
     if prev is None or len(data) < len(prev[0]):
         hacked_inputs[version_id] = (data, verdict, reason)
+        return True
+    return False
 
 
 def run_generator_synthesis(
@@ -313,12 +321,15 @@ def run_generator_synthesis(
     deadline: float | None = None,
     raw_replies: list[dict[str, Any]] | None = None,
     previous_iterations: list[SynthesisIteration] | None = None,
+    seen_inputs: set[str] | None = None,
+    max_cases_per_round: int = 24,
 ) -> SynthesisResult:
     """Iteratively synthesize Python test generators via Qwen with CPU slope feedback."""
     iso = worker or IsolatedWorker()
     cpu_limit = runner.get_limits(problem_id).cpu_seconds
     result = SynthesisResult(problem_id=problem_id, target_version=target_version)
     previous = previous_iterations or []
+    checked_inputs = seen_inputs if seen_inputs is not None else set()
     source_context = _bounded_source_diff(reference_src, variant_src)
     tot_in = 0
     tot_out = 0
@@ -386,6 +397,12 @@ def run_generator_synthesis(
 
         hypothesis = str(parsed.get("hypothesis") or parsed.get("diff_analysis") or "")[:500]
         family = str(parsed.get("family") or hypothesis)[:160]
+        parameters = parsed.get("parameters")
+        parameters = {
+            key[:80]: value[:120] if isinstance(value, str) else value
+            for key, value in list(parameters.items())[:8]
+            if isinstance(key, str) and type(value) in {str, int, bool}
+        } if isinstance(parameters, dict) else {}
         expected_verdict = str(parsed.get("expected_verdict") or "WA")
         try:
             gen_timeout = 5.0 if deadline is None else min(5.0, deadline - monotonic())
@@ -405,10 +422,15 @@ def run_generator_synthesis(
         round_hacked: list[str] = []
         observations: list[dict[str, Any]] = []
         checked_count = 0
+        duplicate_count = 0
 
         for data in valid_inputs:
-            if deadline is not None and monotonic() >= deadline:
+            if checked_count >= max_cases_per_round or (deadline is not None and monotonic() >= deadline):
                 break
+            digest = sha256(data).hexdigest()
+            if digest in checked_inputs:
+                duplicate_count += 1
+                continue
             ev: BatchEvaluation = runner.evaluate_input(
                 problem_id,
                 data,
@@ -419,6 +441,9 @@ def run_generator_synthesis(
                 deadline=deadline,
             )
             checked_count += 1
+            if (ev.reference.verdict == "OK" and {v.version_id for v in ev.versions} == set(open_versions)
+                    and all(v.verdict == "OK" or v.is_hack for v in ev.versions)):
+                checked_inputs.add(digest)
             target = next((v for v in ev.versions if v.version_id == target_version), None)
             observation = target if ev.reference.verdict == "OK" else ev.reference
             if observation is not None:
@@ -434,7 +459,10 @@ def run_generator_synthesis(
                     slope_samples.append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
                 if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
                     round_hacked.append(v.version_id)
-                    _record_smaller_hack(result.hacked_inputs, v.version_id, data, v.verdict, v.reason)
+                    if _record_smaller_hack(result.hacked_inputs, v.version_id, data, v.verdict, v.reason):
+                        result.provenance[v.version_id] = {
+                            "family": family, "seed": round_seed, "hypothesis": hypothesis, "parameters": parameters,
+                        }
 
         slope = cpu_growth(slope_samples, cpu_limit=cpu_limit)
         if not valid_inputs:
@@ -451,7 +479,12 @@ def run_generator_synthesis(
             )
         elif target_version in round_hacked:
             feedback = "The target gave a candidate counterexample in this family."
-        elif family and family in tried_families:
+        elif checked_count == 0 and duplicate_count:
+            feedback = "The generated bytes were already checked. Change the scale, values, or mechanism."
+        elif family and any(
+            family.casefold() == attempt.family.casefold() and (not parameters or parameters == attempt.parameters)
+            for attempt in history
+        ):
             feedback = (
                 f"Family {family!r} was already tested and produced no counterexample "
                 f"({checked_count}/{len(valid_inputs)} valid cases executed). "
@@ -468,6 +501,7 @@ def run_generator_synthesis(
             hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
             checked_count=checked_count, validation_errors=validation_errors,
             target_observations=observations[:4], feedback=feedback,
+            parameters=parameters, duplicate_count=duplicate_count,
         ))
 
     result.usage = QwenUsage(tot_in, tot_out, tot_in + tot_out)

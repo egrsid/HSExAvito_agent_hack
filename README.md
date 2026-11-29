@@ -100,3 +100,7 @@ python3 -B run_agent.py problems --work work/v3-zero-llm --mode zero-llm --token
 # Полный автономный режим для незнакомой папки задач финала (с Qwen)
 python3 -B run_agent.py path/to/final_problems --work work/v3-final --seconds 300 --token-budget 100000
 ```
+
+В v7 у найденной версии поле `search_candidate` содержит отпечаток задачи, ID версии, путь и SHA‑256 входа, семейство, seed, гипотезу и наблюдаемый вердикт. Запись со статусом `needs_confirmation` передаётся на независимый повтор. В `synthesis_rounds` видны параметры, причины отклонения и число повторных входов, которые поиск пропустил.
+
+Рецепты для шести открытых ресурсных версий запускаются отдельно от общего поиска. [Передача ресурсных тестов](docs/09_v6_participant_b_handoff.md)

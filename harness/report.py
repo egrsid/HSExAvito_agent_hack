@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ from harness.strategies.generator_synthesis import (
 from harness.strategies.isolated_worker import IsolatedWorker
 from harness.strategies.mutations import apply_mutations
 from harness.strategies.qwen_client import QWEN_MODEL, call_qwen, extract_json_content
+from harness.strategies.search_artifacts import candidate_record, task_fingerprint
 from harness.strategies.signals import SuspectCard, analyze_variant, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.strategies.universal_fuzzer import generate_universal_cases
@@ -52,6 +54,8 @@ class VersionOutcome:
     max_cpu_ratio: float = 0.0
     max_cand_cpu: float = 0.0
     _best_data: bytes | None = field(default=None, repr=False)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    search_candidate: dict[str, Any] | None = None
 
     def maybe_record_hack(
         self,
@@ -91,6 +95,7 @@ class VersionOutcome:
             "suspect_signals": self.suspect_signals,
             "max_cpu_ratio": round(self.max_cpu_ratio, 3),
             "max_cand_cpu": round(self.max_cand_cpu, 6),
+            "search_candidate": self.search_candidate,
         }
 
 
@@ -108,9 +113,11 @@ class _TaskContext:
     outcomes: dict[str, VersionOutcome]
     cpu_samples: dict[str, list[tuple[int, float, float]]]
     observations: list[dict[str, Any]]
+    fingerprint: str
     task_status: str = "completed"
     synth_iters_done: dict[str, int] = field(default_factory=dict)
     synthesis_history: dict[str, list[SynthesisIteration]] = field(default_factory=dict)
+    seen_inputs: set[str] = field(default_factory=set)
 
 
 def _git_head(repo_root: Path) -> str:
@@ -313,6 +320,10 @@ def run_autonomous_pipeline(
                 {"input": ev.input_name, "reference": ev.reference.verdict, "reason": ev.reference.reason}
             )
             return
+        checked = {v.version_id for v in ev.versions}
+        open_ids = {vid for vid, outcome in ctx.outcomes.items() if outcome.status != "hacked"}
+        if checked == open_ids and all(v.verdict == "OK" or v.is_hack for v in ev.versions):
+            ctx.seen_inputs.add(sha256(data).hexdigest())
         for v in ev.versions:
             out = ctx.outcomes[v.version_id]
             ctx.cpu_samples[v.version_id].append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
@@ -360,6 +371,14 @@ def run_autonomous_pipeline(
                         allowed_versions=all_allowed,
                     )
                     out.input_path = str(saved)
+                    provenance = out.provenance
+                    out.search_candidate = candidate_record(
+                        ctx.fingerprint, vid, out._best_data, saved,
+                        family=provenance.get("family", out.strategy or "local"), seed=provenance.get("seed", seed),
+                        hypothesis=provenance.get("hypothesis") or out.evidence, verdict=out.verdict,
+                    )
+                    if provenance.get("parameters"):
+                        out.search_candidate["parameters"] = provenance["parameters"]
                     out.repro_command = f"python3 -B -m harness --problems-dir {problems_dir} run {pid} {saved}"
                     if out.phase:
                         phase_counts[out.phase] = phase_counts.get(out.phase, 0) + 1
@@ -381,6 +400,7 @@ def run_autonomous_pipeline(
                 "requires_checker": ctx.profile.requires_checker,
                 "limitations": list(ctx.profile.limitations),
                 "self_check_errors": ctx.self_check_errors,
+                "task_fingerprint": ctx.fingerprint,
                 "observations": ctx.observations[-25:],
                 "synthesis_rounds": {
                     version: [round_.to_dict() for round_ in rounds]
@@ -447,7 +467,7 @@ def run_autonomous_pipeline(
             outcomes[spec.version_id].suspect_signals = [s.code for s in card.signals]
 
         # Phase 0: Profile + self-check (allow up to 45s for loaded Qwen server)
-        boot_window = min(max(30.0, (task_deadline - monotonic()) * 0.65), max(5.0, deadline - monotonic() - 5.0))
+        boot_window = max(0.0, (task_deadline - monotonic()) * 0.55)
         profile, self_check_errors = _resolve_profile(
             pid,
             task_dir,
@@ -475,15 +495,19 @@ def run_autonomous_pipeline(
             outcomes=outcomes,
             cpu_samples={vid: [] for vid in version_ids},
             observations=[],
+            fingerprint=task_fingerprint(task_dir, [ref_spec.source_path, *(spec.source_path for spec in var_specs)]),
         )
         contexts[pid] = ctx
 
         # Phase 2A: Statement samples + mutations
         samples = extract_samples(statement)
+        local_until = task_deadline
+        if mode == "full" and (budget.total_limit != 0 or synth_replies):
+            now = monotonic()
+            local_until = now + max(0.0, task_deadline - now) * 0.60
         if mode != "baseline-raw":
             for idx, (s_bytes, _) in enumerate(samples):
-                if monotonic() >= task_deadline:
-                    ctx.task_status = "budget_exhausted"
+                if monotonic() >= local_until:
                     break
                 open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
                 if not open_v:
@@ -495,12 +519,12 @@ def run_autonomous_pipeline(
                     versions=open_v,
                     checker=profile.checker,
                     validate=profile.validate,
-                    deadline=task_deadline,
+                    deadline=local_until,
                 )
                 apply_evaluation(ctx, ev, s_bytes, phase="phase2_samples", strategy="statement_sample")
                 if profile.source == "contest" and profile.input_trust != "uncertain":
                     for mut in apply_mutations(pid, s_bytes.decode("utf-8", errors="replace")):
-                        if monotonic() >= task_deadline:
+                        if monotonic() >= local_until:
                             break
                         m_bytes = mut.input_text.encode("utf-8")
                         try:
@@ -517,7 +541,7 @@ def run_autonomous_pipeline(
                             versions=open_v,
                             checker=profile.checker,
                             validate=None,
-                            deadline=task_deadline,
+                            deadline=local_until,
                         )
                         apply_evaluation(ctx, mev, m_bytes, phase="phase2_mutations", strategy=mut.name)
 
@@ -525,23 +549,24 @@ def run_autonomous_pipeline(
             has_validator = profile.input_trust != "uncertain"
 
             # Phase 2B: Universal 0-token fuzzer FIRST (fast, 0 tokens, batch validated!)
-            if has_validator and monotonic() < task_deadline and any(o.status != "hacked" for o in ctx.outcomes.values()):
+            if has_validator and monotonic() < local_until and any(o.status != "hacked" for o in ctx.outcomes.values()):
                 for f_idx, cand_bytes in enumerate(
                     generate_universal_cases(
                         statement,
                         list(cards.values()),
                         profile.validate,
-                        max_input_bytes=profile.max_input_bytes,
+                        max_input_bytes=min(profile.max_input_bytes, 4096) if mode == "full" else profile.max_input_bytes,
                         max_cases=max_fuzzer_cases,
                         validate_batch_fn=profile.validate_batch,
                         schema=profile.schema,
                         seed=seed,
-                        deadline=task_deadline,
+                        deadline=local_until,
                     )
                 ):
-                    if monotonic() >= task_deadline:
-                        ctx.task_status = "budget_exhausted"
+                    if monotonic() >= local_until:
                         break
+                    if sha256(cand_bytes).hexdigest() in ctx.seen_inputs:
+                        continue
                     open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
                     if not open_v:
                         break
@@ -552,7 +577,7 @@ def run_autonomous_pipeline(
                         versions=open_v,
                         checker=profile.checker,
                         validate=None,
-                        deadline=task_deadline,
+                        deadline=local_until,
                     )
                     apply_evaluation(ctx, ev, cand_bytes, phase="phase2_fuzzer", strategy="universal_fuzzer")
 
@@ -645,17 +670,19 @@ def run_autonomous_pipeline(
                         seed=seed,
                         deadline=version_deadline,
                         raw_replies=(synth_replies or {}).get(vid),
+                        seen_inputs=ctx.seen_inputs,
                     )
                     ctx.synthesis_history[vid] = rep.iterations
                     ctx.synth_iters_done[vid] = len(rep.iterations)
                     for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
-                        ctx.outcomes[hv].maybe_record_hack(
+                        if ctx.outcomes[hv].maybe_record_hack(
                             data=hdata,
                             verdict=hverdict,
                             reason=hreason,
                             phase="phase3_synthesis",
                             strategy="generator_synthesis",
-                        )
+                        ):
+                            ctx.outcomes[hv].provenance = rep.provenance.get(hv, {})
 
         # Atomic checkpoint after EVERY task so progress is never lost
         persist_and_build_report()
@@ -706,17 +733,19 @@ def run_autonomous_pipeline(
                     deadline=version_deadline,
                     raw_replies=saved_replies[done_so_far:] if saved_replies is not None else None,
                     previous_iterations=ctx.synthesis_history.get(vid),
+                    seen_inputs=ctx.seen_inputs,
                 )
                 ctx.synthesis_history.setdefault(vid, []).extend(rep.iterations)
                 ctx.synth_iters_done[vid] = done_so_far + len(rep.iterations)
                 for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
-                    ctx.outcomes[hv].maybe_record_hack(
+                    if ctx.outcomes[hv].maybe_record_hack(
                         data=hdata,
                         verdict=hverdict,
                         reason=hreason,
                         phase="phase3_synthesis_pass2",
                         strategy="generator_synthesis",
-                    )
+                    ):
+                        ctx.outcomes[hv].provenance = rep.provenance.get(hv, {})
             persist_and_build_report()
 
     return persist_and_build_report()
