@@ -50,6 +50,7 @@ class VersionEvaluation:
     stdout_preview: str = ""
     stderr_preview: str = ""
     is_hack: bool = False
+    is_tier1_objective: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,7 +104,7 @@ def _preview(text: str, limit: int = 160) -> str:
 
 def _version_evaluation(
     spec: SolutionSpec, run: RunResult, *, verdict: str | None = None,
-    reason: str | None = None, is_hack: bool = False,
+    reason: str | None = None, is_hack: bool = False, is_tier1_objective: bool = False,
 ) -> VersionEvaluation:
     return VersionEvaluation(
         version_id=spec.version_id,
@@ -117,6 +118,7 @@ def _version_evaluation(
         stdout_preview=_preview(run.stdout),
         stderr_preview=_preview(run.stderr),
         is_hack=is_hack,
+        is_tier1_objective=is_tier1_objective,
     )
 
 
@@ -335,8 +337,11 @@ class ProblemRunner:
                     version_eval = _version_evaluation(
                         spec, candidate, verdict=result.verdict, reason=result.reason,
                         is_hack=result.verdict == "WA",
+                        is_tier1_objective=bool(result.details.get("tier1_objective")),
                     )
-                elif candidate.status == "TLE" and sys.platform.startswith("linux"):
+                elif candidate.status == "TLE" and (
+                    sys.platform.startswith("linux") or sys.platform == "darwin"
+                ):
                     # Two further runs on identical input, with paired reference measurements.
                     if len(reference_runs) == 1:
                         reference_runs.extend(run(ref_spec) for _ in range(2))

@@ -1,4 +1,4 @@
-"""Autonomous multi-phase pipeline (Phases 0-4) and experiment reporting for v3."""
+"""Autonomous multi-phase pipeline (Phases 0-4) with two-pass scheduling & atomic reports."""
 
 from __future__ import annotations
 
@@ -13,16 +13,19 @@ from countertests import save_candidate
 from harness.catalog import discover_catalog
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
-from harness.runner.runner import CONTEST_PROBLEMS_DIR
 from harness.strategies.generated_profile import bootstrap_profile_with_qwen
-from harness.strategies.generator_synthesis import run_generator_synthesis
+from harness.strategies.generator_synthesis import (
+    run_generator_synthesis,
+    synthesize_edge_cases_with_qwen,
+)
 from harness.strategies.isolated_worker import IsolatedWorker
 from harness.strategies.mutations import apply_mutations
-from harness.strategies.qwen_client import QWEN_MODEL, QwenUsage, call_qwen, extract_json_content
+from harness.strategies.qwen_client import QWEN_MODEL, call_qwen, extract_json_content
 from harness.strategies.signals import SuspectCard, analyze_variant, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.strategies.universal_fuzzer import generate_universal_cases
 from harness.task_profile import (
+    WITNESS_KINDS,
     TaskProfile,
     build_fallback_profile,
     extract_samples,
@@ -58,9 +61,12 @@ class VersionOutcome:
         phase: str,
         strategy: str,
     ) -> bool:
-        """Store or minimize hack candidate (smaller byte size wins)."""
-        if self._best_data is not None and len(data) >= len(self._best_data):
-            return False
+        """Store or minimize hack candidate (smaller byte size wins for WA/RE; keep TLE)."""
+        if self._best_data is not None:
+            if self.verdict in {"WA", "RE"} and verdict == "TLE":
+                return False
+            if self.verdict == verdict and len(data) >= len(self._best_data):
+                return False
         self._best_data = data
         self.status = "hacked"
         self.verdict = verdict
@@ -87,6 +93,24 @@ class VersionOutcome:
         }
 
 
+@dataclass
+class _TaskContext:
+    pid: str
+    task_dir: Path
+    version_ids: tuple[str, ...]
+    ref_src: str
+    statement: str
+    var_sources: dict[str, str]
+    cards: dict[str, SuspectCard]
+    profile: TaskProfile
+    self_check_errors: list[str]
+    outcomes: dict[str, VersionOutcome]
+    cpu_samples: dict[str, list[tuple[int, float, float]]]
+    observations: list[dict[str, Any]]
+    task_status: str = "completed"
+    synth_iters_done: dict[str, int] = field(default_factory=dict)
+
+
 def _git_head(repo_root: Path) -> str:
     try:
         proc = subprocess.run(
@@ -102,22 +126,30 @@ def _git_head(repo_root: Path) -> str:
         return "unknown"
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def _resolve_profile(
     pid: str,
     task_dir: Path,
     problems_dir: Path,
     ref_src: str,
     statement: str,
+    runner: ProblemRunner,
     *,
     mode: RunMode,
     budget: TokenBudget,
     worker: IsolatedWorker,
+    deadline: float | None,
     bootstrap_replies: dict[str, list[dict[str, Any]]] | None,
 ) -> tuple[TaskProfile, list[str]]:
     declarative = load_declarative_profile(task_dir, pid)
     if declarative is not None:
         profile, controls = declarative
-        errs = self_check(profile, controls)
+        errs = self_check(profile, controls, deadline=deadline)
         if not errs:
             return profile, []
         fallback, _ = build_fallback_profile(task_dir, pid, problems_root=problems_dir)
@@ -129,8 +161,10 @@ def _resolve_profile(
                 answer_kind=fallback.answer_kind,
                 max_input_bytes=fallback.max_input_bytes,
                 source="fallback",
-                requires_checker=True,
+                requires_checker=fallback.answer_kind in WITNESS_KINDS,
                 eps=fallback.eps,
+                input_trust="uncertain",
+                limitations=tuple(errs),
             ),
             errs,
         )
@@ -141,6 +175,13 @@ def _resolve_profile(
     if budget.total_limit == 0 and not (bootstrap_replies and pid in bootstrap_replies):
         return fallback, []
 
+    ref_spec, _ = runner.discover_solutions(pid)
+    limits = runner.get_limits(pid)
+
+    def _ref_output_cb(data: bytes, cb_deadline: float | None) -> str | None:
+        res = runner._run_spec(ref_spec, data, limits.cpu_seconds, limits.memory_mib, cb_deadline)
+        return res.stdout if res.status == "OK" else None
+
     synthesized, errs, _ = bootstrap_profile_with_qwen(
         pid,
         statement,
@@ -149,6 +190,8 @@ def _resolve_profile(
         worker=worker,
         raw_replies=(bootstrap_replies or {}).get(pid),
         fallback_profile=fallback,
+        deadline=deadline,
+        reference_output=_ref_output_cb,
     )
     return (synthesized or fallback), errs
 
@@ -183,7 +226,8 @@ def _run_raw_baseline(
         if res is None:
             return {}
         try:
-            raw = call_qwen(sys_prompt, user_payload, max_tokens=2048)
+            timeout = 90.0 if deadline is None else max(5.0, min(90.0, deadline - monotonic() - 1.0))
+            raw = call_qwen(sys_prompt, user_payload, max_tokens=2048, timeout=timeout)
         except ValueError:
             budget.reconcile(res, None)
             return {}
@@ -211,13 +255,13 @@ def _run_raw_baseline(
             input_name=f"raw:{target_version}",
             versions=open_versions,
             checker=profile.checker,
-            validate=profile.validate,
+            validate=None,
             deadline=deadline,
         )
         if ev.reference.verdict != "OK":
             continue
         for v in ev.versions:
-            if v.is_hack and not (v.verdict == "WA" and profile.requires_checker):
+            if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
                 prev = found.get(v.version_id)
                 if prev is None or len(data) < len(prev[0]):
                     found[v.version_id] = (data, v.verdict, v.reason)
@@ -237,8 +281,9 @@ def run_autonomous_pipeline(
     bootstrap_replies: dict[str, list[dict[str, Any]]] | None = None,
     synth_replies: dict[str, list[dict[str, Any]]] | None = None,
     raw_replies: dict[str, dict[str, Any]] | None = None,
+    edge_case_replies: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run Phases 0-4 on any problem directory and write work_dir/report.json."""
+    """Run Phases 0-4 with two-pass fair scheduling and atomic reporting on any task directory."""
     started = monotonic()
     deadline = started + seconds
     problems_path = Path(problems_path)
@@ -255,16 +300,129 @@ def run_autonomous_pipeline(
     effective_budget = 0 if mode == "zero-llm" else token_budget
     budget = TokenBudget(total_limit=effective_budget)
     all_allowed = {vid for vids in catalog.values() for vid in vids}
-
-    task_reports: dict[str, Any] = {}
-    phase_counts: dict[str, int] = {}
-    verdict_counts: dict[str, int] = {}
     catalog_items = list(catalog.items())
+    contexts: dict[str, _TaskContext] = {}
+
+    def apply_evaluation(
+        ctx: _TaskContext, ev: BatchEvaluation, data: bytes, *, phase: str, strategy: str
+    ) -> None:
+        if ev.reference.verdict != "OK":
+            ctx.observations.append(
+                {"input": ev.input_name, "reference": ev.reference.verdict, "reason": ev.reference.reason}
+            )
+            return
+        for v in ev.versions:
+            out = ctx.outcomes[v.version_id]
+            ctx.cpu_samples[v.version_id].append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
+            if v.verdict == "TLE_UNCONFIRMED" or (v.verdict == "TLE" and not v.is_hack):
+                if out.status in {"open", "matched"}:
+                    out.status = "tle_unconfirmed"
+                    out.verdict = v.verdict
+                    out.evidence = v.reason
+                    out.input_bytes = len(data)
+            elif v.is_hack:
+                if v.verdict == "WA" and ctx.profile.requires_checker and not v.is_tier1_objective:
+                    if out.status == "open":
+                        out.status = "requires_checker"
+                        out.verdict = "NEEDS_REVIEW"
+                        out.evidence = "Multiple valid answers possible without verified witness checker"
+                    continue
+                out.maybe_record_hack(
+                    data=data,
+                    verdict=v.verdict,
+                    reason=v.reason,
+                    phase=phase,
+                    strategy=strategy,
+                )
+            elif v.verdict == "OK" and out.status == "open":
+                out.status = "matched"
+
+    def persist_and_build_report() -> dict[str, Any]:
+        task_reports: dict[str, Any] = {}
+        phase_counts: dict[str, int] = {}
+        verdict_counts: dict[str, int] = {}
+
+        for pid, ctx in contexts.items():
+            cpu_limit = runner.get_limits(pid).cpu_seconds
+            for vid, out in ctx.outcomes.items():
+                slope = cpu_growth(ctx.cpu_samples[vid], cpu_limit=cpu_limit)
+                out.max_cpu_ratio = slope.max_ratio
+                out.max_cand_cpu = slope.max_cand_cpu
+                if out.status == "hacked" and out._best_data is not None:
+                    saved = save_candidate(
+                        work_dir,
+                        vid,
+                        out._best_data,
+                        out.verdict,
+                        out.evidence,
+                        allowed_versions=all_allowed,
+                    )
+                    out.input_path = str(saved)
+                    out.repro_command = f"python3 -B -m harness --problems-dir {problems_dir} run {pid} {saved}"
+                    if out.phase:
+                        phase_counts[out.phase] = phase_counts.get(out.phase, 0) + 1
+                    verdict_counts[out.verdict] = verdict_counts.get(out.verdict, 0) + 1
+
+            status = ctx.task_status
+            if ctx.profile.requires_checker and any(
+                o.status == "requires_checker" for o in ctx.outcomes.values()
+            ):
+                status = "requires_checker"
+            elif any(o.status != "hacked" for o in ctx.outcomes.values()) and status == "completed":
+                status = "partial"
+
+            task_reports[pid] = {
+                "status": status,
+                "profile_source": ctx.profile.source,
+                "answer_kind": ctx.profile.answer_kind,
+                "input_trust": ctx.profile.input_trust,
+                "requires_checker": ctx.profile.requires_checker,
+                "limitations": list(ctx.profile.limitations),
+                "self_check_errors": ctx.self_check_errors,
+                "observations": ctx.observations[-25:],
+                "versions": {vid: out.to_dict() for vid, out in ctx.outcomes.items()},
+            }
+
+        total_versions = sum(len(v) for v in catalog.values())
+        hacked_total = sum(
+            1
+            for trep in task_reports.values()
+            for vrep in trep["versions"].values()
+            if vrep["status"] == "hacked"
+        )
+        used_tokens = budget.committed_input + budget.committed_output
+        report = {
+            "metadata": {
+                "commit": _git_head(Path(__file__).resolve().parents[1]),
+                "model": QWEN_MODEL,
+                "mode": mode,
+                "seed": seed,
+                "problems_path": str(problems_path),
+                "elapsed_seconds": round(monotonic() - started, 3),
+            },
+            "summary": {
+                "total_tasks": len(catalog),
+                "total_versions": total_versions,
+                "hacked_total": hacked_total,
+                "hacked_by_phase": phase_counts,
+                "hacked_by_verdict": verdict_counts,
+                "tokens_per_hack": round(used_tokens / hacked_total, 1) if hacked_total else None,
+            },
+            "token_budget": budget.to_dict(),
+            "tasks": task_reports,
+        }
+        _atomic_write_json(work_dir / "report.json", report)
+        return report
+
+    # =========================================================================
+    # PASS 1 (Fair fast sweep across ALL tasks: first 50% of budget when >1 task)
+    # =========================================================================
+    pass1_end = deadline if len(catalog_items) == 1 else started + seconds * 0.50
 
     for task_idx, (pid, version_ids) in enumerate(catalog_items):
-        remaining_global = max(0.0, deadline - monotonic())
+        remaining_p1 = max(0.0, pass1_end - monotonic())
         remaining_tasks = max(1, len(catalog_items) - task_idx)
-        task_deadline = min(deadline, monotonic() + remaining_global / remaining_tasks)
+        task_deadline = min(deadline, monotonic() + remaining_p1 / remaining_tasks)
 
         task_dir = problems_dir / pid
         ref_spec, var_specs = runner.discover_solutions(pid)
@@ -289,56 +447,38 @@ def run_autonomous_pipeline(
             problems_dir,
             ref_src,
             statement,
+            runner,
             mode=mode,
             budget=budget,
             worker=worker,
+            deadline=min(task_deadline, monotonic() + max(10.0, (task_deadline - monotonic()) * 0.35)),
             bootstrap_replies=bootstrap_replies,
         )
 
-        cpu_samples: dict[str, list[tuple[int, float, float]]] = {vid: [] for vid in version_ids}
-        observations: list[dict[str, Any]] = []
-        task_status = "completed"
+        ctx = _TaskContext(
+            pid=pid,
+            task_dir=task_dir,
+            version_ids=tuple(version_ids),
+            ref_src=ref_src,
+            statement=statement,
+            var_sources=var_sources,
+            cards=cards,
+            profile=profile,
+            self_check_errors=self_check_errors,
+            outcomes=outcomes,
+            cpu_samples={vid: [] for vid in version_ids},
+            observations=[],
+        )
+        contexts[pid] = ctx
 
-        def apply_evaluation(ev: BatchEvaluation, data: bytes, *, phase: str, strategy: str) -> None:
-            if ev.reference.verdict != "OK":
-                observations.append(
-                    {"input": ev.input_name, "reference": ev.reference.verdict, "reason": ev.reference.reason}
-                )
-                return
-            for v in ev.versions:
-                out = outcomes[v.version_id]
-                cpu_samples[v.version_id].append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
-                if v.verdict == "TLE_UNCONFIRMED" or (v.verdict == "TLE" and not v.is_hack):
-                    if out.status in {"open", "matched"}:
-                        out.status = "tle_unconfirmed"
-                        out.verdict = v.verdict
-                        out.evidence = v.reason
-                        out.input_bytes = len(data)
-                elif v.is_hack:
-                    if v.verdict == "WA" and profile.requires_checker:
-                        if out.status == "open":
-                            out.status = "requires_checker"
-                            out.verdict = "NEEDS_REVIEW"
-                            out.evidence = "Multiple valid answers possible without verified checker"
-                        continue
-                    out.maybe_record_hack(
-                        data=data,
-                        verdict=v.verdict,
-                        reason=v.reason,
-                        phase=phase,
-                        strategy=strategy,
-                    )
-                elif v.verdict == "OK" and out.status == "open":
-                    out.status = "matched"
-
-        # Phase 2A: Statement samples + mutations (unless baseline-raw)
+        # Phase 2A: Statement samples + mutations
         samples = extract_samples(statement)
         if mode != "baseline-raw":
             for idx, (s_bytes, _) in enumerate(samples):
                 if monotonic() >= task_deadline:
-                    task_status = "budget_exhausted"
+                    ctx.task_status = "budget_exhausted"
                     break
-                open_v = [vid for vid, o in outcomes.items() if o.status != "hacked"]
+                open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
                 if not open_v:
                     break
                 ev = runner.evaluate_input(
@@ -350,31 +490,73 @@ def run_autonomous_pipeline(
                     validate=profile.validate,
                     deadline=task_deadline,
                 )
-                apply_evaluation(ev, s_bytes, phase="phase2_samples", strategy="statement_sample")
-                for mut in apply_mutations(pid, s_bytes.decode("utf-8", errors="replace")):
+                apply_evaluation(ctx, ev, s_bytes, phase="phase2_samples", strategy="statement_sample")
+                if profile.input_trust != "uncertain":
+                    for mut in apply_mutations(pid, s_bytes.decode("utf-8", errors="replace")):
+                        if monotonic() >= task_deadline:
+                            break
+                        m_bytes = mut.input_text.encode("utf-8")
+                        try:
+                            validate_candidate(m_bytes, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+                        except (InputBudgetExceeded, ValueError):
+                            continue
+                        open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
+                        if not open_v:
+                            break
+                        mev = runner.evaluate_input(
+                            pid,
+                            m_bytes,
+                            input_name=f"mut:{mut.name}",
+                            versions=open_v,
+                            checker=profile.checker,
+                            validate=None,
+                            deadline=task_deadline,
+                        )
+                        apply_evaluation(ctx, mev, m_bytes, phase="phase2_mutations", strategy=mut.name)
+
+            # Never trust mutated/fuzzed/synthesized inputs if no input validator succeeded!
+            has_validator = profile.input_trust != "uncertain"
+
+            # Phase 2A+: Qwen Edge-Case Sniper (1 fast call per unseen task in full mode!)
+            if (
+                has_validator
+                and mode == "full"
+                and profile.source != "contest"
+                and (budget.total_limit != 0 or (edge_case_replies and pid in edge_case_replies))
+                and monotonic() < task_deadline
+                and any(o.status != "hacked" for o in ctx.outcomes.values())
+                and not (bootstrap_replies and pid in bootstrap_replies and synth_replies)
+            ):
+                edge_inputs, _ = synthesize_edge_cases_with_qwen(
+                    pid,
+                    statement,
+                    ref_src,
+                    profile,
+                    budget=budget if not (edge_case_replies and pid in edge_case_replies) else None,
+                    worker=worker,
+                    seed=seed,
+                    deadline=min(task_deadline, monotonic() + max(8.0, (task_deadline - monotonic()) * 0.25)),
+                    raw_reply=(edge_case_replies or {}).get(pid),
+                )
+                for e_idx, e_bytes in enumerate(edge_inputs):
                     if monotonic() >= task_deadline:
                         break
-                    m_bytes = mut.input_text.encode("utf-8")
-                    try:
-                        validate_candidate(m_bytes, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-                    except (InputBudgetExceeded, ValueError):
-                        continue
-                    open_v = [vid for vid, o in outcomes.items() if o.status != "hacked"]
+                    open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
                     if not open_v:
                         break
-                    mev = runner.evaluate_input(
+                    ev = runner.evaluate_input(
                         pid,
-                        m_bytes,
-                        input_name=f"mut:{mut.name}",
+                        e_bytes,
+                        input_name=f"edge:{e_idx+1}",
                         versions=open_v,
                         checker=profile.checker,
-                        validate=profile.validate,
+                        validate=None,
                         deadline=task_deadline,
                     )
-                    apply_evaluation(mev, m_bytes, phase="phase2_mutations", strategy=mut.name)
+                    apply_evaluation(ctx, ev, e_bytes, phase="phase2_edge_cases", strategy="qwen_edge_sniper")
 
-            # Phase 2B: Universal 0-token fuzzer
-            if monotonic() < task_deadline and any(o.status != "hacked" for o in outcomes.values()):
+            # Phase 2B: Universal 0-token fuzzer (batch validated!)
+            if has_validator and monotonic() < task_deadline and any(o.status != "hacked" for o in ctx.outcomes.values()):
                 for f_idx, cand_bytes in enumerate(
                     generate_universal_cases(
                         statement,
@@ -382,12 +564,13 @@ def run_autonomous_pipeline(
                         profile.validate,
                         max_input_bytes=profile.max_input_bytes,
                         max_cases=max_fuzzer_cases,
+                        validate_batch_fn=profile.validate_batch,
                     )
                 ):
                     if monotonic() >= task_deadline:
-                        task_status = "budget_exhausted"
+                        ctx.task_status = "budget_exhausted"
                         break
-                    open_v = [vid for vid, o in outcomes.items() if o.status != "hacked"]
+                    open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
                     if not open_v:
                         break
                     ev = runner.evaluate_input(
@@ -396,21 +579,22 @@ def run_autonomous_pipeline(
                         input_name=f"fuzzer:{f_idx+1}",
                         versions=open_v,
                         checker=profile.checker,
-                        validate=profile.validate,
+                        validate=None,
                         deadline=task_deadline,
                     )
-                    apply_evaluation(ev, cand_bytes, phase="phase2_fuzzer", strategy="universal_fuzzer")
+                    apply_evaluation(ctx, ev, cand_bytes, phase="phase2_fuzzer", strategy="universal_fuzzer")
 
-        # Phase 3: Qwen Generator Synthesis (or raw baseline)
-        if mode in {"full", "baseline-raw"} and monotonic() < task_deadline:
-            pending_vids = [vid for vid in version_ids if outcomes[vid].status != "hacked"]
+        # Phase 3 (Pass 1): First synthesis round (requires validated input profile!)
+        if mode in {"full", "baseline-raw"} and profile.input_trust != "uncertain" and monotonic() < task_deadline:
+            pass1_iters = max_synth_iters if len(catalog_items) == 1 else min(1, max_synth_iters)
+            pending_vids = [vid for vid in version_ids if ctx.outcomes[vid].status != "hacked"]
             for idx_v, vid in enumerate(pending_vids):
                 now = monotonic()
-                if outcomes[vid].status == "hacked" or now >= task_deadline:
+                if ctx.outcomes[vid].status == "hacked" or now >= task_deadline:
                     continue
                 rem_versions = max(1, len(pending_vids) - idx_v)
                 version_deadline = now + (task_deadline - now) / rem_versions
-                open_v = [v for v, o in outcomes.items() if o.status != "hacked"]
+                open_v = [v for v, o in ctx.outcomes.items() if o.status != "hacked"]
                 if mode == "baseline-raw":
                     found = _run_raw_baseline(
                         pid,
@@ -426,13 +610,14 @@ def run_autonomous_pipeline(
                         raw_reply=(raw_replies or {}).get(vid),
                     )
                     for hv, (hdata, hverdict, hreason) in found.items():
-                        outcomes[hv].maybe_record_hack(
+                        ctx.outcomes[hv].maybe_record_hack(
                             data=hdata,
                             verdict=hverdict,
                             reason=hreason,
                             phase="phase3_raw_baseline",
                             strategy="raw_json",
                         )
+                    ctx.synth_iters_done[vid] = 1
                 else:
                     rep = run_generator_synthesis(
                         pid,
@@ -446,13 +631,14 @@ def run_autonomous_pipeline(
                         open_versions=open_v,
                         budget=budget if not (synth_replies and vid in synth_replies) else None,
                         worker=worker,
-                        max_iterations=max_synth_iters,
+                        max_iterations=pass1_iters,
                         seed=seed,
                         deadline=version_deadline,
                         raw_replies=(synth_replies or {}).get(vid),
                     )
+                    ctx.synth_iters_done[vid] = pass1_iters
                     for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
-                        outcomes[hv].maybe_record_hack(
+                        ctx.outcomes[hv].maybe_record_hack(
                             data=hdata,
                             verdict=hverdict,
                             reason=hreason,
@@ -460,69 +646,63 @@ def run_autonomous_pipeline(
                             strategy="generator_synthesis",
                         )
 
-        # Phase 4: Persist confirmed minimal candidates & CPU slope summaries
-        cpu_limit = runner.get_limits(pid).cpu_seconds
-        for vid, out in outcomes.items():
-            slope = cpu_growth(cpu_samples[vid], cpu_limit=cpu_limit)
-            out.max_cpu_ratio = slope.max_ratio
-            out.max_cand_cpu = slope.max_cand_cpu
-            if out.status == "hacked" and out._best_data is not None:
-                saved = save_candidate(
-                    work_dir,
+        # Atomic checkpoint after EVERY task so progress is never lost
+        persist_and_build_report()
+
+    # =========================================================================
+    # PASS 2 (Deep refinement across tasks that STILL have open versions)
+    # =========================================================================
+    if mode == "full" and len(catalog_items) > 1 and max_synth_iters > 1 and monotonic() < deadline:
+        open_tasks = [
+            ctx
+            for ctx in contexts.values()
+            if ctx.profile.input_trust != "uncertain"
+            and any(o.status != "hacked" for o in ctx.outcomes.values())
+        ]
+        for t_idx, ctx in enumerate(open_tasks):
+            now = monotonic()
+            if now >= deadline:
+                break
+            rem_tasks = max(1, len(open_tasks) - t_idx)
+            task_deadline = min(deadline, now + (deadline - now) / rem_tasks)
+            pending_vids = [vid for vid in ctx.version_ids if ctx.outcomes[vid].status != "hacked"]
+            for idx_v, vid in enumerate(pending_vids):
+                now_v = monotonic()
+                if ctx.outcomes[vid].status == "hacked" or now_v >= task_deadline:
+                    continue
+                done_so_far = ctx.synth_iters_done.get(vid, 0)
+                left_iters = max(0, max_synth_iters - done_so_far)
+                if left_iters <= 0:
+                    continue
+                rem_v = max(1, len(pending_vids) - idx_v)
+                version_deadline = now_v + (task_deadline - now_v) / rem_v
+                open_v = [v for v, o in ctx.outcomes.items() if o.status != "hacked"]
+                rep = run_generator_synthesis(
+                    ctx.pid,
                     vid,
-                    out._best_data,
-                    out.verdict,
-                    out.evidence,
-                    allowed_versions=all_allowed,
+                    ctx.statement,
+                    ctx.ref_src,
+                    ctx.var_sources[vid],
+                    ctx.cards[vid],
+                    ctx.profile,
+                    runner,
+                    open_versions=open_v,
+                    budget=budget if not (synth_replies and vid in synth_replies) else None,
+                    worker=worker,
+                    max_iterations=left_iters,
+                    seed=seed + 100 + done_so_far,
+                    deadline=version_deadline,
+                    raw_replies=((synth_replies or {}).get(vid) or [])[done_so_far:] or None,
                 )
-                out.input_path = str(saved)
-                out.repro_command = f"python3 -B -m harness --problems-dir {problems_dir} run {pid} {saved}"
-                if out.phase:
-                    phase_counts[out.phase] = phase_counts.get(out.phase, 0) + 1
-                verdict_counts[out.verdict] = verdict_counts.get(out.verdict, 0) + 1
+                ctx.synth_iters_done[vid] = done_so_far + left_iters
+                for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
+                    ctx.outcomes[hv].maybe_record_hack(
+                        data=hdata,
+                        verdict=hverdict,
+                        reason=hreason,
+                        phase="phase3_synthesis_pass2",
+                        strategy="generator_synthesis",
+                    )
+            persist_and_build_report()
 
-        if profile.requires_checker and any(o.status == "requires_checker" for o in outcomes.values()):
-            task_status = "requires_checker"
-        elif any(o.status != "hacked" for o in outcomes.values()) and task_status == "completed":
-            task_status = "partial"
-
-        task_reports[pid] = {
-            "status": task_status,
-            "profile_source": profile.source,
-            "answer_kind": profile.answer_kind,
-            "requires_checker": profile.requires_checker,
-            "self_check_errors": self_check_errors,
-            "observations": observations,
-            "versions": {vid: out.to_dict() for vid, out in outcomes.items()},
-        }
-
-    total_versions = sum(len(v) for v in catalog.values())
-    hacked_total = sum(
-        1
-        for trep in task_reports.values()
-        for vrep in trep["versions"].values()
-        if vrep["status"] == "hacked"
-    )
-    used_tokens = budget.committed_input + budget.committed_output
-    report = {
-        "metadata": {
-            "commit": _git_head(Path(__file__).resolve().parents[1]),
-            "model": QWEN_MODEL,
-            "mode": mode,
-            "seed": seed,
-            "problems_path": str(problems_path),
-            "elapsed_seconds": round(monotonic() - started, 3),
-        },
-        "summary": {
-            "total_tasks": len(catalog),
-            "total_versions": total_versions,
-            "hacked_total": hacked_total,
-            "hacked_by_phase": phase_counts,
-            "hacked_by_verdict": verdict_counts,
-            "tokens_per_hack": round(used_tokens / hacked_total, 1) if hacked_total else None,
-        },
-        "token_budget": budget.to_dict(),
-        "tasks": task_reports,
-    }
-    (work_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return report
+    return persist_and_build_report()

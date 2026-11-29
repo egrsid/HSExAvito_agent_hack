@@ -6,24 +6,31 @@ import json
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 
 from harness.checkers import CheckResult, CheckerFn, check_default_tokens, get_checker
 from harness.input_gate import CONTEST_PROBLEM_IDS, MAX_INPUT_BYTES, validate_candidate, validate_contest_candidate
+from harness.input_schema import InputSchema
 from harness.runner.runner import CONTEST_PROBLEMS_DIR
 
-AnswerKind = Literal["exact", "float", "multiple"]
+AnswerKind = Literal["exact", "float", "multiple", "float_witness"]
+FloatTolerance = Literal["absolute", "relative", "either"]
+ANSWER_KINDS = {"exact", "float", "multiple", "float_witness"}
+WITNESS_KINDS = {"multiple", "float_witness"}
 
 _SAMPLE_BLOCK_RE = re.compile(
-    r"^\s*(?:\*\*)?(ввод|вывод|input|output)(?:\*\*)?:?[^\S\n]*\n"
+    r"^[^\S\n]*(?:#{1,6}\s+)?(?:\*\*)?(ввод|вывод|входные данные|выходные данные|input|output)"
+    r"(?:\s+\d+)?(?:\*\*)?:?[^\S\n]*\n"
     r"\s*\x60{3}[^\n]*\n(.*?)^\x60{3}[^\S\n]*$",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
 _MULTIPLE_HINT_RE = re.compile(
     r"выведите\s+люб(?:ой|ую|ое|ые)|в\s+любом\s+порядке|любой\s+из\s+возможных|"
-    r"несколько\s+возможных\s+ответов|any\s+valid|any\s+of\s+them|in\s+any\s+order",
+    r"несколько\s+возможных\s+ответов|any\s+valid|any\s+of\s+them|in\s+any\s+order|"
+    r"(?:print|output|return)\s+any\b",
     re.IGNORECASE,
 )
 _FLOAT_HINT_RE = re.compile(
@@ -32,6 +39,14 @@ _FLOAT_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _EPS_RE = re.compile(r"(?:10\s*\^\s*\{?\s*(-\d+)\s*\}?|1e(-\d+))", re.IGNORECASE)
+_OUTPUT_HEADING = re.compile(r"^#{1,6}\s+(?:формат вывода|выходные данные|output(?: format)?)\s*$", re.I | re.M)
+_WITNESS_HINT = re.compile(r"раскраск|свидетельств|witness|coloring|assignment", re.I)
+_ABSOLUTE_HINT = re.compile(r"абсолютн|absolute", re.I)
+_RELATIVE_HINT = re.compile(r"относительн\w*\s+погрешност|relative\s+(?:error|or|and)", re.I)
+
+
+class ProfileUncertain(RuntimeError):
+    """No validation verdict was reached, for example because a worker timed out."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +74,120 @@ class TaskProfile:
     source: str = "fallback"  # "contest", "profile_json", "synthesized", "fallback"
     requires_checker: bool = False
     eps: float | None = None
+    schema: InputSchema | None = None
+    input_trust: Literal["trusted", "self_checked", "uncertain"] = "trusted"
+    limitations: tuple[str, ...] = ()
+    validate_batch: Callable[[list[bytes]], list[str | None]] | None = None
+
+    def confirmation_issue(self, verdict: str) -> str | None:
+        if self.input_trust == "uncertain":
+            return "; ".join(self.limitations) or "Input constraints could not be validated"
+        if self.requires_checker and verdict == "WA":
+            return "Output checker needs independent verification"
+        return None
+
+
+_SENTINEL_TOKENS = frozenset({"YES", "NO", "-1", "IMPOSSIBLE", "NONE"})
+_STRICT_INT_RE = re.compile(r"^[+-]?\d{1,25}$")
+
+
+def make_header_witness_checker(
+    answer_kind: AnswerKind,
+    eps: float | None = 1e-6,
+    tolerance: FloatTolerance = "either",
+) -> CheckerFn:
+    """Tier-1 objective checker for multi-answer tasks when a full witness checker is unavailable.
+
+    Catches objective / feasibility mismatches (YES vs NO, wrong float optimum R, wrong optimal
+    count after YES) with zero false positives on valid alternative witnesses.
+    """
+    eff_eps = eps if eps is not None else 1e-6
+    float_cmp = make_float_checker(eff_eps, tolerance) if answer_kind == "float_witness" else None
+
+    def _check(input_text: str, expected_output: str, candidate_output: str) -> CheckResult:
+        exp_toks = expected_output.split()
+        cand_toks = candidate_output.split()
+        if not exp_toks and not cand_toks:
+            return CheckResult(True, "OK", "Both empty")
+        if bool(exp_toks) != bool(cand_toks):
+            return CheckResult(
+                False,
+                "WA",
+                "Empty vs non-empty output mismatch",
+                details={"tier1_objective": True},
+            )
+        exp0 = exp_toks[0].upper()
+        cand0 = cand_toks[0].upper()
+        if exp0 in _SENTINEL_TOKENS or cand0 in _SENTINEL_TOKENS:
+            if exp0 != cand0:
+                return CheckResult(
+                    False,
+                    "WA",
+                    f"Feasibility header mismatch: expected {exp_toks[0]!r}, got {cand_toks[0]!r}",
+                    details={"tier1_objective": True},
+                )
+            if (
+                exp0 == "YES"
+                and len(exp_toks) >= 2
+                and len(cand_toks) >= 2
+                and _STRICT_INT_RE.match(exp_toks[1])
+                and _STRICT_INT_RE.match(cand_toks[1])
+            ):
+                if exp_toks[1] != cand_toks[1]:
+                    return CheckResult(
+                        False,
+                        "WA",
+                        f"Optimal count/value after YES mismatch: expected {exp_toks[1]!r}, got {cand_toks[1]!r}",
+                        details={"tier1_objective": True},
+                    )
+                if len(cand_toks) != len(exp_toks):
+                    return CheckResult(
+                        False,
+                        "WA",
+                        f"Output token count mismatch after YES {exp_toks[1]}: expected {len(exp_toks)}, got {len(cand_toks)}",
+                        details={"tier1_objective": True},
+                    )
+            elif len(exp_toks) == 1 and len(cand_toks) != 1:
+                return CheckResult(
+                    False,
+                    "WA",
+                    f"Unexpected trailing tokens after {exp_toks[0]!r}",
+                    details={"tier1_objective": True},
+                )
+            return CheckResult(True, "OK", "Tier-1 feasibility/objective header matched")
+
+        if float_cmp is not None:
+            res = float_cmp(input_text, exp_toks[0], cand_toks[0])
+            if not res.ok:
+                return CheckResult(False, "WA", res.reason, details={"tier1_objective": True})
+            if len(cand_toks) != len(exp_toks):
+                return CheckResult(
+                    False,
+                    "WA",
+                    f"Witness token count mismatch: expected {len(exp_toks)}, got {len(cand_toks)}",
+                    details={"tier1_objective": True},
+                )
+            return CheckResult(True, "OK", "Tier-1 float objective and token count matched")
+
+        return CheckResult(True, "OK", "Tier-1 check passed; witness requires custom checker")
+
+    return _check
+
+
+def restrict_profile(profile: TaskProfile, reasons: list[str]) -> TaskProfile:
+    needs_checker = profile.answer_kind in WITNESS_KINDS
+    checker = (
+        make_header_witness_checker(profile.answer_kind, profile.eps)
+        if needs_checker and profile.checker is check_default_tokens
+        else profile.checker
+    )
+    return replace(
+        profile,
+        checker=checker,
+        input_trust="uncertain",
+        requires_checker=needs_checker,
+        limitations=tuple(dict.fromkeys((*profile.limitations, *reasons))),
+    )
 
 
 def extract_samples(statement_path_or_text: Path | str) -> list[tuple[bytes, str]]:
@@ -72,7 +201,7 @@ def extract_samples(statement_path_or_text: Path | str) -> list[tuple[bytes, str
     pending: bytes | None = None
     pairs: list[tuple[bytes, str]] = []
     for label, data in _SAMPLE_BLOCK_RE.findall(text):
-        if label.lower() in {"ввод", "input"}:
+        if label.lower() in {"ввод", "входные данные", "input"}:
             pending = data.encode("utf-8")
         elif pending is not None:
             pairs.append((pending, data))
@@ -80,8 +209,10 @@ def extract_samples(statement_path_or_text: Path | str) -> list[tuple[bytes, str
     return pairs
 
 
-def make_float_checker(eps: float = 1e-6) -> CheckerFn:
+def make_float_checker(eps: float = 1e-6, tolerance: FloatTolerance = "either") -> CheckerFn:
     """Compare output tokens with relative/absolute tolerance `eps` for numeric values."""
+    if not math.isfinite(eps) or eps <= 0 or tolerance not in {"absolute", "relative", "either"}:
+        raise ValueError("Invalid float tolerance")
 
     def _check(input_text: str, expected_output: str, candidate_output: str) -> CheckResult:
         del input_text
@@ -96,7 +227,6 @@ def make_float_checker(eps: float = 1e-6) -> CheckerFn:
         for idx, (exp_tok, cand_tok) in enumerate(zip(exp_tokens, cand_tokens)):
             try:
                 exp_val = float(exp_tok)
-                cand_val = float(cand_tok)
             except ValueError:
                 if exp_tok != cand_tok:
                     return CheckResult(
@@ -105,11 +235,14 @@ def make_float_checker(eps: float = 1e-6) -> CheckerFn:
                         f"Token mismatch at index {idx}: expected {exp_tok!r}, got {cand_tok!r}",
                     )
                 continue
-            if not (math.isfinite(exp_val) and math.isfinite(cand_val)):
-                if exp_tok.lower() != cand_tok.lower():
-                    return CheckResult(False, "WA", f"Non-finite float mismatch at index {idx}")
-                continue
-            if abs(exp_val - cand_val) > eps * max(1.0, abs(exp_val)):
+            if not math.isfinite(exp_val):
+                return CheckResult(False, "CHECKER_ERROR", f"Non-finite reference number at index {idx}")
+            try:
+                cand_val = float(cand_tok)
+            except ValueError:
+                return CheckResult(False, "WA", f"Expected a numeric token at index {idx}")
+            scale = {"absolute": 1.0, "relative": abs(exp_val), "either": max(1.0, abs(exp_val))}[tolerance]
+            if not math.isfinite(cand_val) or abs(exp_val - cand_val) > eps * scale:
                 return CheckResult(
                     False,
                     "WA",
@@ -120,34 +253,96 @@ def make_float_checker(eps: float = 1e-6) -> CheckerFn:
     return _check
 
 
-def self_check(profile: TaskProfile, controls: ProfileControls) -> list[str]:
+def check_float_witness(checker: CheckerFn, eps: float, tolerance: FloatTolerance) -> CheckerFn:
+    compare = make_float_checker(eps, tolerance)
+
+    def check(input_text: str, reference: str, candidate: str) -> CheckResult:
+        expected = reference.split(maxsplit=1)
+        actual = candidate.split(maxsplit=1)
+        try:
+            reference_numeric = bool(expected) and math.isfinite(float(expected[0]))
+        except ValueError:
+            reference_numeric = False
+        if not reference_numeric:
+            return CheckResult(False, "CHECKER_ERROR", "Missing or invalid reference objective")
+        if not actual:
+            return CheckResult(False, "WA", "Missing objective")
+        result = compare(input_text, expected[0], actual[0])
+        return checker(input_text, reference, candidate) if result.ok else result
+
+    return check
+
+
+def answer_format(statement: str) -> tuple[AnswerKind, float | None, FloatTolerance]:
+    heading = _OUTPUT_HEADING.search(statement)
+    text = statement[heading.end():] if heading else statement
+    text = re.split(r"^#{1,6}\s+(?:примеры?|examples?|samples?)\b", text, maxsplit=1, flags=re.I | re.M)[0]
+    if _FLOAT_HINT_RE.search(text) or re.search(r"(?:within\s+1e-\d+|погрешност\w+)", text, re.I):
+        witness = _MULTIPLE_HINT_RE.search(text) or _WITNESS_HINT.search(text)
+        epsilon = _EPS_RE.search(text)
+        eps = 10.0 ** max(-300, int(epsilon.group(1) or epsilon.group(2))) if epsilon else None
+        absolute = bool(_ABSOLUTE_HINT.search(text))
+        relative = bool(_RELATIVE_HINT.search(text))
+        # In Russian, "относительно оптимальной" describes the baseline, not the tolerance metric.
+        mode: FloatTolerance = "either" if absolute == relative else "absolute" if absolute else "relative"
+        return ("float_witness" if witness else "float"), eps, mode
+    return ("multiple" if _MULTIPLE_HINT_RE.search(text) else "exact"), None, "either"
+
+
+def self_check(profile: TaskProfile, controls: ProfileControls, *, deadline: float | None = None) -> list[str]:
     """Verify input validator and output checker against positive and negative controls."""
     errors: list[str] = []
     for idx, data in enumerate(controls.valid_inputs):
+        if deadline is not None and monotonic() >= deadline:
+            return [*errors, "Profile self-check exceeded deadline"]
         try:
             validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"valid_input[{idx}] rejected: {exc}")
 
     for idx, data in enumerate(controls.invalid_inputs):
+        if deadline is not None and monotonic() >= deadline:
+            return [*errors, "Profile self-check exceeded deadline"]
         try:
             validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-        except Exception:  # noqa: BLE001
+        except ValueError:
+            continue
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"invalid_input[{idx}] validation was inconclusive: {exc}")
             continue
         errors.append(f"invalid_input[{idx}] was unexpectedly accepted")
 
     for idx, case in enumerate(controls.output_cases):
+        if deadline is not None and monotonic() >= deadline:
+            return [*errors, "Profile self-check exceeded deadline"]
         try:
             res = profile.checker(case.input_text, case.reference, case.candidate)
+            verdict = res.verdict
+            accepted = res.ok
         except Exception as exc:  # noqa: BLE001
             errors.append(f"output_case[{idx}] raised checker exception: {exc}")
             continue
-        if case.accepted and not res.ok:
+        if verdict not in {"OK", "WA"} or accepted is not (verdict == "OK"):
+            errors.append(f"output_case[{idx}] checker was inconclusive: {verdict}: {res.reason}")
+        elif case.accepted and not accepted:
             errors.append(f"output_case[{idx}] expected OK, got {res.verdict}: {res.reason}")
         elif not case.accepted and res.ok:
             errors.append(f"output_case[{idx}] expected rejection, got OK")
 
     return errors
+
+
+def sample_controls(samples: list[tuple[bytes, str]]) -> tuple[OutputControl, ...]:
+    controls: list[OutputControl] = []
+    for data, output in samples:
+        text = data.decode("utf-8")
+        controls.append(OutputControl(text, output, output, True))
+        if output.split():
+            controls.extend((
+                OutputControl(text, output, "", False),
+                OutputControl(text, output, output + "\n0\n", False),
+            ))
+    return tuple(controls)
 
 
 def _make_integer_ranges_validator(
@@ -174,7 +369,9 @@ def load_declarative_profile(
     problem_id: str,
 ) -> tuple[TaskProfile, ProfileControls] | None:
     """Load profile.json or rehearsal.json if present next to statement.md."""
-    samples = extract_samples(problem_dir / "statement.md")
+    statement_path = problem_dir / "statement.md"
+    statement = statement_path.read_text(encoding="utf-8-sig") if statement_path.is_file() else ""
+    samples = extract_samples(statement)
     sample_inputs = tuple(inp for inp, _ in samples)
 
     profile_path = problem_dir / "profile.json"
@@ -184,8 +381,13 @@ def load_declarative_profile(
         out_cfg = cfg.get("output") or {}
         max_bytes = int(cfg.get("max_input_bytes") or MAX_INPUT_BYTES)
 
+        schema = None
         kind = inp_cfg.get("kind")
-        if kind == "integer_tokens":
+        if kind == "records":
+            schema = InputSchema.from_config(inp_cfg)
+            validate = schema.validate
+            invalids = [b""]
+        elif kind == "integer_tokens":
             count = int(inp_cfg["count"])
             lo = int(inp_cfg["min"])
             hi = int(inp_cfg["max"])
@@ -199,18 +401,26 @@ def load_declarative_profile(
             validate = _make_integer_ranges_validator(ranges)
             invalids = [b"", b"not_an_int\n"]
         else:
-            def validate(data: bytes) -> None:
-                data.decode("utf-8")
+            raise ValueError(f"Unknown input schema: {kind!r}")
 
-            invalids = [b""]
+        if schema is None:
+            schema = InputSchema.from_config({"fields": [
+                {"name": f"token_{i}", "min": lo, "max": hi} for i, (lo, hi) in enumerate(ranges)
+            ]})
+        for data in sample_inputs[:2]:
+            try:
+                invalids.extend(schema.invalid_controls(data))
+            except ValueError:
+                pass  # The positive self-check reports a schema that rejects the example.
 
         out_kind: AnswerKind = out_cfg.get("kind", "exact")
-        eps = float(out_cfg["eps"]) if out_kind == "float" else None
-        checker = make_float_checker(eps or 1e-6) if out_kind == "float" else check_default_tokens
-        out_controls = tuple(
-            OutputControl(inp.decode("utf-8", errors="replace"), out, out, True)
-            for inp, out in samples
-        )
+        if out_kind not in ANSWER_KINDS:
+            raise ValueError(f"Unknown output kind: {out_kind!r}")
+        detected, inferred_eps, tolerance = answer_format(statement)
+        if detected in WITNESS_KINDS:
+            out_kind = detected
+        eps = inferred_eps or float(out_cfg.get("eps", 1e-6)) if out_kind in {"float", "float_witness"} else None
+        checker = make_float_checker(eps, out_cfg.get("tolerance", tolerance)) if out_kind == "float" else check_default_tokens
         profile = TaskProfile(
             problem_id=problem_id,
             validate=validate,
@@ -218,10 +428,11 @@ def load_declarative_profile(
             answer_kind=out_kind,
             max_input_bytes=max_bytes,
             source="profile_json",
-            requires_checker=(out_kind == "multiple"),
+            requires_checker=out_kind in WITNESS_KINDS,
             eps=eps,
+            schema=schema,
         )
-        return profile, ProfileControls(sample_inputs, tuple(invalids), out_controls)
+        return profile, ProfileControls(sample_inputs, tuple(dict.fromkeys(invalids)), sample_controls(samples))
 
     rehearsal_path = problem_dir / "rehearsal.json"
     if rehearsal_path.is_file():
@@ -258,10 +469,7 @@ def build_fallback_profile(
     statement = statement_path.read_text(encoding="utf-8-sig") if statement_path.is_file() else ""
     samples = extract_samples(statement)
     sample_inputs = tuple(inp for inp, _ in samples)
-    out_controls = tuple(
-        OutputControl(inp.decode("utf-8", errors="replace"), out, out, True)
-        for inp, out in samples
-    )
+    out_controls = sample_controls(samples)
 
     is_bundled = (
         problems_root is not None
@@ -281,22 +489,13 @@ def build_fallback_profile(
         )
         return profile, ProfileControls(sample_inputs, (b"", b"\n"), out_controls)
 
-    eps: float | None = None
-    if _FLOAT_HINT_RE.search(statement):
-        answer_kind = "float"
-        m = _EPS_RE.search(statement)
-        exp = int(m.group(1) or m.group(2)) if m else -6
-        eps = 10.0**exp
-        checker: CheckerFn = make_float_checker(eps)
-        requires_checker = False
-    elif _MULTIPLE_HINT_RE.search(statement):
-        answer_kind = "multiple"
-        checker = check_default_tokens
-        requires_checker = True
+    answer_kind, eps, tolerance = answer_format(statement)
+    if answer_kind == "float":
+        checker = make_float_checker(eps or 1e-6, tolerance)
+    elif answer_kind in WITNESS_KINDS:
+        checker = make_header_witness_checker(answer_kind, eps or 1e-6, tolerance)
     else:
-        answer_kind = "exact"
         checker = check_default_tokens
-        requires_checker = False
 
     def validate_utf8(data: bytes) -> None:
         data.decode("utf-8")
@@ -308,7 +507,9 @@ def build_fallback_profile(
         answer_kind=answer_kind,
         max_input_bytes=MAX_INPUT_BYTES,
         source="fallback",
-        requires_checker=requires_checker,
+        requires_checker=answer_kind in WITNESS_KINDS,
         eps=eps,
+        input_trust="uncertain",
+        limitations=("No validator for the task's input constraints",),
     )
     return profile, ProfileControls(sample_inputs, (b"", b"   \n"), out_controls)

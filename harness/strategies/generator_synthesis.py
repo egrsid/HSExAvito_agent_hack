@@ -17,21 +17,32 @@ from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import TaskProfile
 
 GENERATOR_SYSTEM_PROMPT = (
-    "Ты эксперт по поиску ошибок в олимпиадных решениях. По условию, эталону, исходнику версии "
-    "и статической карточке улик напиши короткий Python-генератор тестов (15-40 строк), "
-    "который построит допустимые входы для поломки версии (WA, RE или TLE).\n"
-    "Верни ТОЛЬКО краткий JSON с гипотезой и блок ```python с функцией generate(rng):\n"
-    '{"hypothesis":"что и почему сломается","expected_verdict":"WA|RE|TLE"}\n'
+    "Ты эксперт-взломщик олимпиадных задач. Тебе даны условие задачи, эталонное решение (reference_code), "
+    "неправильная версия (variant_code) и статическая сводка.\n"
+    "Сначала мысленно и кратко в JSON сравни reference_code и variant_code по 3 осям:\n"
+    "A) Крайние/вырожденные входы (минимальный N=0/1/2, пустой/NO/YES ответ, отрицательные, 0, дубликаты, мульти-тест t>=2 с незачищенными глобальными массивами).\n"
+    "B) Логический дифф (ослабленное условие, сравнение только с сыном вместо поддерева, выбор первого подходящего ответа вместо минимума/максимума, < вместо <=, переполнение int32, потеря точности float, граничный индекс).\n"
+    "C) Асимптотика и стек (какой валидный вход переводит variant_code в O(N^2)/O(N*M)/экспоненту/RecursionError, пока reference_code быстрый: убывающий/возрастающий/равный массив на N_max, бамбук в дереве, плотный граф, максимум запросов).\n"
+    "Затем напиши Python-функцию generate(rng), возвращающую список из 10-25 полных допустимых входов (сначала 8-20 маленьких точечных WA/RE-тестов, в конце 2-4 полномасштабных TLE/RE-теста около верхних границ условия).\n"
+    "Верни ТОЛЬКО краткий JSON + блок ```python:\n"
+    '{"diff_analysis":"2-3 предложения: где именно расходятся reference и variant","hypothesis":"цель атаки","expected_verdict":"WA|RE|TLE"}\n'
     "```python\n"
     "def generate(rng):\n"
     "    return ['...']\n"
     "```\n"
-    "Правила:\n"
-    "1) generate(rng) получает stdlib random.Random (НЕ numpy: используй randint/choice/shuffle) "
-    "и возвращает список 5-25 строк, где КАЖДЫЙ элемент — это ОДИН ПОЛНЫЙ допустимый вход (строки теста разделены '\\n').\n"
-    "2) Для TLE/RE генерируй нарастающие размеры до максимума из условия.\n"
-    "3) Для HASH_MOD_COLLISION подбери в Python циклом (по случайным строкам длины 6-8 за ~1500 попыток) пару разных строк с одинаковым хэшем и вставь их в небольшой валидный тест с запросом, зависящим от сравнения/префикса.\n"
-    "4) Запрещены os, subprocess, socket, pathlib, urllib, open/eval/exec."
+    "Жёсткие правила:\n"
+    "1) СТРОЙ ВХОД КОНСТРУКТИВНО по гарантиям условия! Если гарантируется дерево — строй дерево из корня; если непересекающиеся объекты — строй разбиением сетки/слоёв; если уникальные точки — используй set; соблюдай sum(n) и точный формат чтения из reference_code.\n"
+    "2) generate(rng) получает stdlib random.Random (НЕ numpy) и возвращает list[str], где КАЖДЫЙ элемент — ОДИН полный тест (строки разделены '\\n').\n"
+    "3) Запрещены os, subprocess, socket, pathlib, urllib, open/eval/exec."
+)
+
+EDGE_CASE_SYSTEM_PROMPT = (
+    "По условию задачи и коду чтения ввода в reference_code напиши короткий Python-генератор "
+    "`def generate(rng):`, возвращающий 10-16 крошечных, на 100% валидных крайних тестов "
+    "(минимальный допустимый размер N=0/1/2, все элементы равны, нули, минимумы/максимумы границ, "
+    "случай с ответом YES и случай с NO/-1, мульти-тест t=2, вырожденное дерево/геометрия/строка). "
+    "Соблюдай все гарантии условия конструктивно! Верни ТОЛЬКО блок ```python с `def generate(rng):` "
+    "(stdlib random.Random, без os/open/subprocess)."
 )
 
 _PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -118,11 +129,18 @@ def _extract_cases(
     worker: IsolatedWorker,
     *,
     seed: int,
+    timeout_s: float = 5.0,
 ) -> list[str]:
     gen_py = parsed.get("generator_py")
     if isinstance(gen_py, str) and gen_py.strip():
         prog = GeneratedProgram(gen_py.strip(), "generate")
-        val = checked_call(worker, prog, {"seed": seed}, timeout_s=2.0)
+        val = checked_call(
+            worker,
+            prog,
+            {"seed": seed},
+            timeout_s=timeout_s,
+            max_output_bytes=25_000_000,
+        )
         cases = val.get("cases")
         if isinstance(cases, list):
             return [str(c) for c in cases if isinstance(c, str) and c.strip()]
@@ -136,6 +154,108 @@ def _extract_cases(
                 out.append(item)
         return out
     raise ValueError("Reply contained neither valid 'generator_py' nor 'cases'")
+
+
+def _validate_case_list(
+    raw_cases: list[str],
+    profile: TaskProfile,
+) -> tuple[list[bytes], list[str]]:
+    candidates: list[bytes] = []
+    for raw_case in raw_cases[:40]:
+        text = raw_case.strip() + "\n"
+        data = text.encode("utf-8")
+        if len(data) <= profile.max_input_bytes:
+            candidates.append(data)
+
+    valid_inputs: list[bytes] = []
+    validation_errors: list[str] = []
+
+    if profile.validate_batch is not None and candidates:
+        errs = profile.validate_batch(candidates)
+        for data, err in zip(candidates, errs):
+            if err is None:
+                valid_inputs.append(data)
+            elif len(validation_errors) < 3:
+                preview = data[:80].decode("utf-8", errors="replace").replace("\n", "\\n")
+                validation_errors.append(f"{err} (sample: {preview!r})")
+    else:
+        for data in candidates:
+            try:
+                validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+            except (InputBudgetExceeded, ValueError) as exc:
+                if len(validation_errors) < 3:
+                    preview = data[:80].decode("utf-8", errors="replace").replace("\n", "\\n")
+                    validation_errors.append(f"{type(exc).__name__}: {exc} (sample: {preview!r})")
+                continue
+            valid_inputs.append(data)
+
+    if not valid_inputs and len(raw_cases) >= 2 and all("\n" not in c for c in raw_cases):
+        joined_data = ("\n".join(c.strip() for c in raw_cases if c.strip()) + "\n").encode("utf-8")
+        try:
+            validate_candidate(joined_data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+            valid_inputs.append(joined_data)
+        except (InputBudgetExceeded, ValueError):
+            pass
+
+    return valid_inputs, validation_errors
+
+
+def synthesize_edge_cases_with_qwen(
+    problem_id: str,
+    statement: str,
+    reference_src: str,
+    profile: TaskProfile,
+    *,
+    budget: TokenBudget | None = None,
+    worker: IsolatedWorker | None = None,
+    seed: int = 27,
+    deadline: float | None = None,
+    raw_reply: dict[str, Any] | None = None,
+) -> tuple[list[bytes], QwenUsage]:
+    """Ask Qwen once per task for 10-16 tiny valid edge-case inputs grounded in reference parsing."""
+    iso = worker or IsolatedWorker()
+    if deadline is not None and monotonic() >= deadline - 1.0:
+        return [], QwenUsage()
+
+    user_payload = {
+        "problem_id": problem_id,
+        "statement": statement,
+        "reference_code": reference_src,
+    }
+    reservation = None
+    if raw_reply is None:
+        if budget is not None:
+            est_in = estimate_tokens(EDGE_CASE_SYSTEM_PROMPT) + estimate_tokens(user_payload)
+            reservation = budget.reserve(est_in, 1536)
+            if reservation is None:
+                return [], QwenUsage()
+        try:
+            timeout = 60.0 if deadline is None else max(5.0, min(60.0, deadline - monotonic() - 1.0))
+            raw = call_qwen(EDGE_CASE_SYSTEM_PROMPT, user_payload, max_tokens=1536, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            if reservation is not None and budget is not None:
+                budget.reconcile(reservation, None)
+            return [], QwenUsage()
+    else:
+        raw = raw_reply
+
+    try:
+        parsed, usage = _parse_generator_reply(raw)
+    except Exception:  # noqa: BLE001
+        if reservation is not None and budget is not None:
+            budget.reconcile(reservation, None)
+        return [], QwenUsage()
+
+    if reservation is not None and budget is not None:
+        budget.reconcile(reservation, usage)
+
+    try:
+        raw_cases = _extract_cases(parsed, iso, seed=seed, timeout_s=3.0)
+    except Exception:  # noqa: BLE001
+        return [], usage
+
+    valid_inputs, _ = _validate_case_list(raw_cases, profile)
+    return valid_inputs, usage
 
 
 def _record_smaller_hack(
@@ -208,7 +328,8 @@ def run_generator_synthesis(
             else:
                 reservation = None
             try:
-                raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048)
+                api_timeout = 90.0 if deadline is None else max(5.0, min(90.0, deadline - monotonic() - 1.0))
+                raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048, timeout=api_timeout)
             except Exception as exc:  # noqa: BLE001
                 if reservation is not None:
                     budget.reconcile(reservation, None)
@@ -230,10 +351,11 @@ def run_generator_synthesis(
         tot_in += usage.prompt_tokens
         tot_out += usage.completion_tokens
 
-        hypothesis = str(parsed.get("hypothesis") or "")
+        hypothesis = str(parsed.get("hypothesis") or parsed.get("diff_analysis") or "")
         expected_verdict = str(parsed.get("expected_verdict") or "WA")
         try:
-            raw_cases = _extract_cases(parsed, iso, seed=seed + idx)
+            gen_timeout = 5.0 if deadline is None else max(0.5, min(5.0, deadline - monotonic()))
+            raw_cases = _extract_cases(parsed, iso, seed=seed + idx, timeout_s=gen_timeout)
         except Exception as exc:  # noqa: BLE001
             result.iterations.append(
                 SynthesisIteration(idx + 1, hypothesis, expected_verdict, 0, 0, error=str(exc))
@@ -241,38 +363,21 @@ def run_generator_synthesis(
             history_notes.append({"iteration": idx + 1, "hypothesis": hypothesis, "error": str(exc)})
             continue
 
-        valid_inputs: list[bytes] = []
-        validation_errors: list[str] = []
-        for raw_case in raw_cases[:40]:
-            text = raw_case.strip() + "\n"
-            data = text.encode("utf-8")
-            try:
-                validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-            except (InputBudgetExceeded, ValueError) as exc:
-                if len(validation_errors) < 2:
-                    validation_errors.append(f"{type(exc).__name__}: {exc}")
-                continue
-            valid_inputs.append(data)
-
-        if not valid_inputs and len(raw_cases) >= 2 and all("\n" not in c for c in raw_cases):
-            joined_data = ("\n".join(c.strip() for c in raw_cases if c.strip()) + "\n").encode("utf-8")
-            try:
-                validate_candidate(joined_data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-                valid_inputs.append(joined_data)
-            except (InputBudgetExceeded, ValueError):
-                pass
+        valid_inputs, validation_errors = _validate_case_list(raw_cases, profile)
 
         slope_samples: list[tuple[int, float, float]] = []
         round_hacked: list[str] = []
 
         for data in valid_inputs:
+            if deadline is not None and monotonic() >= deadline:
+                break
             ev: BatchEvaluation = runner.evaluate_input(
                 problem_id,
                 data,
                 input_name=f"synth:{target_version}:iter{idx+1}",
                 versions=open_versions,
                 checker=profile.checker,
-                validate=profile.validate,
+                validate=None,  # Already validated via batch/candidate gate above
                 deadline=deadline,
             )
             if ev.reference.verdict != "OK":
@@ -280,7 +385,7 @@ def run_generator_synthesis(
             for v in ev.versions:
                 if v.version_id == target_version:
                     slope_samples.append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
-                if v.is_hack and not (v.verdict == "WA" and profile.requires_checker):
+                if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
                     round_hacked.append(v.version_id)
                     _record_smaller_hack(result.hacked_inputs, v.version_id, data, v.verdict, v.reason)
 
