@@ -12,7 +12,7 @@ from time import monotonic
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.input_schema import Field, InputSchema, Repeat
-from harness.strategies.mutations import apply_mutations, tournament_scores
+from harness.strategies.mutations import apply_mutations, mutate_multitest_duplicate, tournament_scores
 from harness.strategies.signals import SuspectCard
 
 _INT_TOKEN_RE = re.compile(r"^[+-]?\d+$")
@@ -163,8 +163,17 @@ def _sample_constant_probes(samples: list[bytes], card: SuspectCard) -> Iterator
             probe_values.append(v)
 
     for sample in samples[:2]:
-        lines = sample.decode("utf-8", errors="replace").splitlines()
+        text = sample.decode("utf-8", errors="replace")
+        for mut in mutate_multitest_duplicate(text):
+            yield mut.input_text.encode("utf-8")
+        lines = text.splitlines()
         tokens_per_line = [ln.split() for ln in lines if ln.strip()]
+        # Detect small header bound n (e.g. graph vertices / query index limit) to prioritize in-range probes
+        header_n: int | None = None
+        if len(tokens_per_line) >= 2 and tokens_per_line[0] and _INT_TOKEN_RE.match(tokens_per_line[0][0]):
+            cand_n = int(tokens_per_line[0][0])
+            if 1 <= cand_n <= 50:
+                header_n = cand_n
         int_positions = [
             (li, ti)
             for li, row in enumerate(tokens_per_line)
@@ -172,8 +181,15 @@ def _sample_constant_probes(samples: list[bytes], card: SuspectCard) -> Iterator
             if _INT_TOKEN_RE.match(tok)
         ]
         # Probe single-position substitutions and uniform scalar fills across small samples
-        for li, ti in int_positions[:4]:
-            for val in probe_values:
+        for li, ti in int_positions[:6]:
+            orig_val = int(tokens_per_line[li][ti])
+            # For body positions that look like 1..n indices, try in-range values first
+            if header_n is not None and li > 0 and 1 <= orig_val <= header_n:
+                local_vals = [v for v in (1, header_n, max(1, header_n - 1), 2, 0) if v != orig_val]
+                ordered_vals = local_vals + [v for v in probe_values if v not in local_vals and v != orig_val]
+            else:
+                ordered_vals = [v for v in probe_values if v != orig_val]
+            for val in ordered_vals:
                 mutated = [row.copy() for row in tokens_per_line]
                 mutated[li][ti] = str(val)
                 yield ("\n".join(" ".join(r) for r in mutated) + "\n").encode("utf-8")
