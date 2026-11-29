@@ -41,7 +41,7 @@ BOOTSTRAP_SYSTEM_PROMPT = """Построй профиль олимпиадно�
 
 Правила для validate_py (ОБЯЗАТЕЛЬНО):
 1) Напиши быструю чистую Python-функцию `def validate_input(text):` (бросай `ValueError` при нарушении, возвращай `None` при успехе). Поле `input_schema` оставь `null` — используй обычный Python, он надёжнее для условных форматов (например `N=0` без следующей строки, токен `null`, мульти-тесты `t`, деревья, геометрия).
-2) Сверь точный порядок чтения ввода с `reference_code`! ВСЕГДА разбирай ввод по токенам (`tokens = text.split()`), как `cin >>` в C++ — не требуй жёстких переносов строк (например, `N` и `root` могут стоять в одной строке или на разных), кроме задач на строки с пробелами или пустую строку при `N=0`. Проверяй границы всех чисел, счётчики, сумму `sum(n)` по тестам, уникальность, отсутствие лишних/недостающих токенов и структурные гарантии условия (связность/дерево проверяй за O(N); O(N^2)-проверку вроде непересечения делай для N<=500 и быстрой сеткой/интервалами для больших N).
+2) Сверь точный порядок чтения ввода с `reference_code`! ВСЕГДА разбирай ввод по токенам (`tokens = text.split()`), как `cin >>` в C++ — не требуй жёстких переносов строк (например, `N` и `root` могут стоять в одной строке или на разных), кроме задач на строки с пробелами или пустую строку при `N=0`. Проверяй границы всех чисел, зависимые границы (`1 <= u, v <= n`, `u != v`, `1 <= k <= n`, `l <= r`), счётчики, сумму `sum(n)` по тестам, уникальность, отсутствие лишних/недостающих токенов и структурные гарантии условия (связность/дерево проверяй за O(N); O(N^2)-проверку вроде непересечения делай для N<=500 и быстрой сеткой/интервалами для больших N).
 3) Если конкретный вход вне области, для которой ты умеешь полностью проверить условие, бросай RuntimeError с причиной. Если правило нигде не проверяется, перечисли его в unchecked_constraints.
 4) Дай 2-4 коротких `invalid_inputs`, нарушающих по одному ограничению. Никакой сети, файлов, os/sys/open.
 
@@ -355,6 +355,7 @@ def bootstrap_profile_with_qwen(
     iso = worker or IsolatedWorker()
     total_usage = QwenUsage()
     errors: list[str] = []
+    last_validate_py = ""
     for attempt in range(3):
         if deadline is not None and deadline - monotonic() < 0.05:
             errors.append("Profile bootstrap deadline exceeded")
@@ -364,6 +365,11 @@ def bootstrap_profile_with_qwen(
         payload: dict[str, Any] = {"statement": statement, "reference_code": reference_src}
         if errors:
             payload["repair_errors"] = "; ".join(errors[:5])
+            if last_validate_py:
+                payload["previous_validate_py"] = last_validate_py[:2400]
+            payload["repair_instruction"] = (
+                "Fix ONLY the reported self-check / parsing errors while keeping all valid sample checks passing."
+            )
 
         reservation = None
         if raw_replies is None and request is None and budget is not None:
@@ -385,6 +391,8 @@ def bootstrap_profile_with_qwen(
                 raw = call_qwen(BOOTSTRAP_SYSTEM_PROMPT, payload, max_tokens=1800, timeout=timeout)
             usage = QwenUsage.from_dict(raw.get("usage"))
             parsed, _ = extract_json_content(raw)
+            if isinstance(parsed.get("validate_py"), str) and parsed["validate_py"].strip():
+                last_validate_py = parsed["validate_py"].strip()
             profile, controls = _parse_profile(problem_id, parsed, statement, iso, deadline, reference_output)
             errors = self_check(profile, replace(controls, output_cases=()), deadline=deadline)
             if not errors:

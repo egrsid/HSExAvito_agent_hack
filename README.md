@@ -125,3 +125,17 @@ python3 -B run_agent.py problems_final --version 4-5 --confirm work/incoming/4-5
 В v7 у найденной версии поле `search_candidate` содержит отпечаток задачи, ID версии, путь и SHA‑256 входа, семейство, seed, гипотезу и наблюдаемый вердикт. Запись со статусом `needs_confirmation` передаётся на независимый повтор. В `synthesis_rounds` видны параметры, причины отклонения и число повторных входов, которые поиск пропустил.
 
 Рецепты для шести открытых ресурсных версий запускаются отдельно от общего поиска. [Передача ресурсных тестов](docs/09_v6_participant_b_handoff.md)
+
+## Запуск автономного агента на скрытых задачах (v8, 30 минут)
+
+```sh
+python3 -B run_agent.py /path/to/hidden_problems \
+  --work work/hidden-final \
+  --export-zip work/hidden-final/submission_latest.zip \
+  --mode full \
+  --seconds 1740 \
+  --token-budget 250000 \
+  --seed 27
+```
+
+После каждой локально подтверждённой находки архив `--export-zip` (по умолчанию `<work>/submission_latest.zip`) обновляется атомарно. При положительном A/B-замере RAG дополнительно передаётся `--rag-index fixtures/rag_bank_v8.json`.

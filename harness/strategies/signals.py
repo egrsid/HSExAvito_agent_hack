@@ -315,6 +315,28 @@ def analyze_variant(
                         "Generate ~400-1000 items to hit birthday-paradox collision",
                     )
                 )
+        if re.search(r"\bsetprecision\s*\(\s*(\d+)\s*\)", var_clean) and not re.search(r"\bfixed\b", var_clean):
+            signals.append(
+                StaticSignal(
+                    "FLOAT_PRECISION_NO_FIXED",
+                    "high",
+                    "Variant uses setprecision() without std::fixed",
+                    "Test large-magnitude float answers (> 100 or > 10000) where significant-digit printing loses 1e-6 precision",
+                )
+            )
+        if (
+            re.search(r"\bwhile\s*\(\s*[tT]\s*--\s*\)|\bfor\s*\([^)]*[tT]\b", var_clean)
+            and re.search(r"\b(?:vector|map|set|unordered_map)\s*<[^>]+>\s+[A-Za-z_]\w*\s*;|\[[0-9]{4,}\]", var_clean)
+            and not re.search(r"\.clear\s*\(|\.assign\s*\(|\bmemset\s*\(", var_clean)
+        ):
+            signals.append(
+                StaticSignal(
+                    "MISSING_GLOBAL_RESET",
+                    "high",
+                    "Multi-test variant uses global containers/arrays without visible clear/assign/memset",
+                    "Test multi-test input with t >= 2 where test 1 populates state and test 2 is smaller",
+                )
+            )
 
     if language == "py":
         if "set_int_max_str_digits" in ref_clean and "set_int_max_str_digits" not in var_clean:
@@ -333,6 +355,38 @@ def analyze_variant(
                     "medium",
                     "Variant uses input() in loop while reference uses sys.stdin",
                     "Scale query/line count to maximum valid input size for TLE",
+                )
+            )
+        if re.search(r"\bbisect\.insort\b|\binsort\s*\(|\.insert\s*\(\s*0\s*,", var_clean):
+            signals.append(
+                StaticSignal(
+                    "QUADRATIC_INSORT_OR_INSERT",
+                    "high",
+                    "Variant uses bisect.insort or list.insert(0, ...) which is O(N^2) on Python lists",
+                    "Generate descending/reverse-ordered events at N_max to force O(N^2) list shifts (TLE)",
+                )
+            )
+        if re.search(r"\[\s*\[[^\]]*\]\s*\*\s*[A-Za-z_]\w*\s+for\b|\[\s*\[\s*0\s*\]\s*\*\s*[A-Za-z_]\w*\s+for\b", var_clean):
+            if not re.search(r"\[\s*\[[^\]]*\]\s*\*\s*[A-Za-z_]\w*\s+for\b", ref_clean):
+                signals.append(
+                    StaticSignal(
+                        "LARGE_2D_ALLOC_MLE",
+                        "high",
+                        "Variant allocates a dense 2D Python list grid (W x L)",
+                        "Test maximal grid/coordinate dimensions (e.g. W=max, L=max) with minimal objects to trigger MLE/TLE",
+                    )
+                )
+        rec_defs = re.findall(r"\bdef\s+([A-Za-z_]\w*)\s*\(", var_clean)
+        if (
+            "setrecursionlimit" not in var_clean
+            and any(len(re.findall(rf"\b{re.escape(fn)}\s*\(", var_clean)) >= 2 for fn in rec_defs)
+        ):
+            signals.append(
+                StaticSignal(
+                    "RECURSION_DEPTH_RISK",
+                    "high",
+                    "Recursive Python function without sys.setrecursionlimit()",
+                    "Construct a deep chain/bamboo tree or monotone sequence of length >= 1500 to hit RecursionError",
                 )
             )
 

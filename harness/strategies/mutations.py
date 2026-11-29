@@ -168,6 +168,27 @@ def apply_mutations(problem_id: str | int, input_text: str) -> list[MutatedCase]
     return fn(input_text)
 
 
+def mutate_multitest_duplicate(input_text: str) -> list[MutatedCase]:
+    """Universal multi-test mutation: double test count t -> 2*t to catch unreset globals."""
+    lines = [ln.strip() for ln in input_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return []
+    first = lines[0].split()
+    if len(first) != 1 or not first[0].isdigit():
+        return []
+    t = int(first[0])
+    if not (1 <= t <= 50):
+        return []
+    body = lines[1:]
+    out = [
+        MutatedCase("multitest_duplicate", "\n".join([str(2 * t), *body, *body]) + "\n"),
+    ]
+    if t == 1 and len(body) >= 2:
+        # Also test reversed-line or repeated-body variants when t == 1
+        out.append(MutatedCase("multitest_triple", "\n".join(["3", *body, *body, *body]) + "\n"))
+    return out
+
+
 # --- Strategy 5: Constructive valid tournament generator for larger K (5..12) ---
 
 def tournament_scores(count: int, results: Iterable[int]) -> tuple[int, ...]:
