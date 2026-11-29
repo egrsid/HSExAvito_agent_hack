@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "work"
@@ -80,7 +80,14 @@ def save_candidate(work, version, data, kind, evidence, *, allowed_versions=VERS
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            path.write_bytes(data)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                temporary_path = Path(temp.name)
+                try:
+                    temp.write(data)
+                    temp.close()
+                    temporary_path.replace(path)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
         if path.read_bytes() != data:
             raise ValueError(f"Изменилось содержимое {path}")
     return path

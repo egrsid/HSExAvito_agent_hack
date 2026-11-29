@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from countertests import save_candidate
 from harness.catalog import discover_catalog
+from harness.confirmation import confirm_with_runner
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.generated_profile import bootstrap_profile_with_qwen
@@ -51,6 +52,7 @@ class VersionOutcome:
     suspect_signals: list[str] = field(default_factory=list)
     max_cpu_ratio: float = 0.0
     max_cand_cpu: float = 0.0
+    confirmation: dict[str, Any] | None = None
     _best_data: bytes | None = field(default=None, repr=False)
 
     def maybe_record_hack(
@@ -87,6 +89,7 @@ class VersionOutcome:
             "input_path": self.input_path,
             "input_bytes": self.input_bytes,
             "evidence": self.evidence,
+            "confirmation": self.confirmation,
             "repro_command": self.repro_command,
             "suspect_signals": self.suspect_signals,
             "max_cpu_ratio": round(self.max_cpu_ratio, 3),
@@ -305,6 +308,26 @@ def run_autonomous_pipeline(
     catalog_items = list(catalog.items())
     contexts: dict[str, _TaskContext] = {}
 
+    def confirm_and_record(
+        ctx: _TaskContext, version: str, data: bytes, verdict: str, *, phase: str, strategy: str,
+    ) -> None:
+        out = ctx.outcomes[version]
+        trace: list[dict[str, Any]] = []
+        result = confirm_with_runner(
+            runner, ctx.profile, data, version, verdict, deadline=deadline,
+            max_trials=4, trace=trace,
+        )
+        evidence = {"status": result.status, "reason": result.reason, "replays": trace}
+        if result.data is None:
+            if out.status != "hacked":
+                out.confirmation = evidence
+            return
+        if out.maybe_record_hack(
+            data=result.data, verdict=verdict, reason=result.reason, phase=phase, strategy=strategy,
+        ):
+            out.confirmation = evidence
+            persist_and_build_report()
+
     def apply_evaluation(
         ctx: _TaskContext, ev: BatchEvaluation, data: bytes, *, phase: str, strategy: str
     ) -> None:
@@ -329,10 +352,8 @@ def run_autonomous_pipeline(
                         out.verdict = "NEEDS_REVIEW"
                         out.evidence = "Multiple valid answers possible without verified witness checker"
                     continue
-                out.maybe_record_hack(
-                    data=data,
-                    verdict=v.verdict,
-                    reason=v.reason,
+                confirm_and_record(
+                    ctx, v.version_id, data, v.verdict,
                     phase=phase,
                     strategy=strategy,
                 )
@@ -619,11 +640,9 @@ def run_autonomous_pipeline(
                         deadline=version_deadline,
                         raw_reply=(raw_replies or {}).get(vid),
                     )
-                    for hv, (hdata, hverdict, hreason) in found.items():
-                        ctx.outcomes[hv].maybe_record_hack(
-                            data=hdata,
-                            verdict=hverdict,
-                            reason=hreason,
+                    for hv, (hdata, hverdict, _) in found.items():
+                        confirm_and_record(
+                            ctx, hv, hdata, hverdict,
                             phase="phase3_raw_baseline",
                             strategy="raw_json",
                         )
@@ -648,11 +667,9 @@ def run_autonomous_pipeline(
                     )
                     ctx.synthesis_history[vid] = rep.iterations
                     ctx.synth_iters_done[vid] = len(rep.iterations)
-                    for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
-                        ctx.outcomes[hv].maybe_record_hack(
-                            data=hdata,
-                            verdict=hverdict,
-                            reason=hreason,
+                    for hv, (hdata, hverdict, _) in rep.hacked_inputs.items():
+                        confirm_and_record(
+                            ctx, hv, hdata, hverdict,
                             phase="phase3_synthesis",
                             strategy="generator_synthesis",
                         )
@@ -709,11 +726,9 @@ def run_autonomous_pipeline(
                 )
                 ctx.synthesis_history.setdefault(vid, []).extend(rep.iterations)
                 ctx.synth_iters_done[vid] = done_so_far + len(rep.iterations)
-                for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
-                    ctx.outcomes[hv].maybe_record_hack(
-                        data=hdata,
-                        verdict=hverdict,
-                        reason=hreason,
+                for hv, (hdata, hverdict, _) in rep.hacked_inputs.items():
+                    confirm_and_record(
+                        ctx, hv, hdata, hverdict,
                         phase="phase3_synthesis_pass2",
                         strategy="generator_synthesis",
                     )

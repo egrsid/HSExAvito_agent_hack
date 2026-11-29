@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +42,7 @@ class CppCompiler:
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.compiler = compiler or self._detect_compiler()
         self.std = std
+        self._toolchain_hash = self._toolchain_fingerprint()
         self._session_cache: dict[tuple[Path, str], CompileResult] = {}
 
     @staticmethod
@@ -49,6 +52,16 @@ class CppCompiler:
             if found:
                 return candidate
         return "g++"
+
+    def _toolchain_fingerprint(self) -> str:
+        executable = Path(shutil.which(self.compiler) or self.compiler).resolve()
+        try:
+            stat = executable.stat()
+            identity = (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            identity = None
+        payload = (sys.platform, platform.machine(), str(executable), identity, self.std)
+        return hashlib.sha256(repr(payload).encode()).hexdigest()[:16]
 
     @staticmethod
     def _file_hash(path: Path) -> str:
@@ -84,7 +97,7 @@ class CppCompiler:
             return prev
 
         extension = ".exe" if os.name == "nt" else ""
-        binary_name = f"{source_path.stem}_{content_hash}{extension}"
+        binary_name = f"{source_path.stem}_{content_hash}_{self._toolchain_hash}{extension}"
         binary_path = self.bin_dir / binary_name
 
         if binary_path.is_file():
