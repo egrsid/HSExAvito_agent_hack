@@ -5,14 +5,58 @@ from __future__ import annotations
 import http.client
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from time import sleep
+from functools import wraps
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+from time import monotonic, sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from harness.run_budget import remaining
+
 QWEN_API_URL = "https://hack-contest.hse-hack-club.ru/v1/chat/completions"
 QWEN_MODEL = "Qwen/Qwen3-Coder-Next"
+_requests = ContextVar("qwen_requests", default=0)
+_trace_path = ContextVar("qwen_trace_path", default=None)
+_trace_phase = ContextVar("qwen_trace_phase", default=None)
+
+
+@contextmanager
+def record_qwen_responses(path: Path | None):
+    token = _trace_path.set(path)
+    try:
+        yield
+    finally:
+        _trace_path.reset(token)
+
+
+@contextmanager
+def qwen_recording_phase(phase: str):
+    token = _trace_phase.set(phase)
+    try:
+        yield
+    finally:
+        _trace_phase.reset(token)
+
+
+def count_qwen_requests(run):
+    @wraps(run)
+    def collect(*args, **kwargs):
+        token = _requests.set(0)
+        try:
+            return run(*args, **kwargs)
+        finally:
+            _requests.reset(token)
+    return collect
+
+
+def qwen_request_count() -> int:
+    return _requests.get()
 
 
 @dataclass(frozen=True)
@@ -106,18 +150,49 @@ def call_qwen(
             "Content-Type": "application/json",
         },
     )
+    deadline = monotonic() + remaining(timeout)
+    if deadline <= monotonic():
+        raise ValueError("Qwen request deadline exceeded")
+    _requests.set(_requests.get() + 1)
+    result: Queue[tuple[dict[str, Any] | None, Exception | None]] = Queue(maxsize=1)
+
+    def fetch() -> None:
+        try:
+            result.put((_fetch_with_retry(req, deadline), None))
+        except Exception as exc:
+            result.put((None, exc))
+
+    Thread(target=fetch, daemon=True).start()
+    try:
+        response, error = result.get(timeout=max(0.0, deadline - monotonic()))
+    except Empty as exc:
+        raise ValueError("Qwen request deadline exceeded") from exc
+    if error is not None:
+        raise error
+    assert response is not None
+    if (trace := _trace_path.get()) is not None:
+        labels = {key: user_payload[key] for key in ("problem_id", "target_version") if key in user_payload} if isinstance(user_payload, dict) else {}
+        with trace.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({**labels, "phase": _trace_phase.get(), "response": response}, ensure_ascii=False) + "\n")
+    return response
+
+
+def _fetch_with_retry(req: Request, deadline: float) -> dict[str, Any]:
     for attempt in range(2):
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            break
         try:
             with urlopen(req, timeout=timeout) as resp:
-                return json.load(resp)
+                parsed = json.load(resp)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Qwen returned a non-object response")
+                return parsed
         except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
-            if exc.code >= 500 and attempt == 0:
-                sleep(1.0)
-                continue
-            raise ValueError(f"Qwen HTTP {exc.code}: {body}") from exc
+            if exc.code < 500 or attempt or deadline - monotonic() <= 1.0:
+                raise ValueError(f"Qwen HTTP {exc.code}") from exc
         except (URLError, http.client.HTTPException, OSError) as exc:
-            if attempt == 0:
-                sleep(1.0)
-                continue
-            raise ValueError(f"Failed to reach Qwen API: {exc}") from exc
+            if attempt or deadline - monotonic() <= 1.0:
+                raise ValueError(f"Failed to reach Qwen API: {exc}") from exc
+        sleep(1.0)
+    raise ValueError("Qwen request deadline exceeded")

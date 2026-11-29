@@ -82,7 +82,7 @@ def candidate_block_reason(version, sha256, credited, blocked):
     return blocked.get((version, sha256))
 
 
-def pack(work, output, paths, limit):
+def pack(work, output, paths, limit, *, check_files=None):
     if not output.name.endswith(".zip"):
         raise ValueError("Выходной файл должен иметь расширение .zip")
     with database(work) as db:
@@ -115,7 +115,9 @@ def pack(work, output, paths, limit):
             seen.append(path.name)
             archive.writestr(ZipInfo(path.name), data, compress_type=ZIP_DEFLATED)
     data = buffer.getvalue()
-    inspect_payload(output.name, data)
+    files = inspect_payload(output.name, data)
+    if check_files is not None:
+        check_files(files)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(data)
     return {"file": str(output), "versions": [name[:-3] for name in seen], "bytes": len(data)}
@@ -269,7 +271,8 @@ def reconcile(work, client, submission_id, attempts, interval):
             previous_state = submission_state(
                 row["verdict"], credited=row["verdict"] == "Засчитано", confirmed_rejections=CONFIRMED_REJECTIONS,
             )
-            if version in credited:
+            credit_matches_attempt = verdict in ACCEPTED or getattr(client, "strict_attempt_status", False) is not True
+            if version in credited and credit_matches_attempt:
                 verdict = "Засчитано"
             elif not verdict or previous_state != "unknown":
                 continue
@@ -287,9 +290,11 @@ def reconcile(work, client, submission_id, attempts, interval):
             "credited_versions": [version for version in VERSIONS if version in credited]}
 
 
-def submit(work, client, path, polls, interval):
+def submit(work, client, path, polls, interval, *, check_files=None):
     data = path.read_bytes()
     files = inspect_payload(path.name, data)
+    if check_files is not None:
+        check_files(files)
     sha256 = digest(data)
     key = (client.mode, path.name, sha256)
     with database(work) as db:

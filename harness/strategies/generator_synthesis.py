@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from difflib import unified_diff
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 from time import monotonic
 from typing import Any
@@ -14,6 +15,8 @@ from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.isolated_worker import GeneratedProgram, IsolatedWorker, checked_call
 from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
+from harness.strategies.rag_bank import RagBank, statement_fingerprint
+from harness.strategies.rag_retriever import format_retrieved_cards, retrieve_cards
 from harness.strategies.signals import CpuSlopeReport, SuspectCard, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import TaskProfile
@@ -105,6 +108,7 @@ class SynthesisIteration:
     hacked: list[str] = field(default_factory=list)
     cpu_slope: CpuSlopeReport | None = None
     error: str | None = None
+    executed: dict[str, int] = field(default_factory=dict)
     family: str = ""
     seed: int | None = None
     checked_count: int = 0
@@ -113,6 +117,8 @@ class SynthesisIteration:
     feedback: str = ""
     parameters: dict[str, Any] = field(default_factory=dict)
     duplicate_count: int = 0
+    rag_card_ids: list[str] = field(default_factory=list)
+    retrieval_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +130,7 @@ class SynthesisIteration:
             "hacked": self.hacked,
             "cpu_slope": self.cpu_slope.to_dict() if self.cpu_slope else None,
             "error": self.error,
+            "executed": self.executed,
             "family": self.family,
             "seed": self.seed,
             "checked_count": self.checked_count,
@@ -132,6 +139,8 @@ class SynthesisIteration:
             "feedback": self.feedback,
             "parameters": self.parameters,
             "duplicate_count": self.duplicate_count,
+            "rag_card_ids": self.rag_card_ids,
+            "retrieval_seconds": self.retrieval_seconds,
         }
 
 
@@ -323,6 +332,11 @@ def run_generator_synthesis(
     previous_iterations: list[SynthesisIteration] | None = None,
     seen_inputs: set[str] | None = None,
     max_cases_per_round: int = 24,
+    rag_index_path: Path | str | None = None,
+    rag_bank: RagBank | None = None,
+    rag_max_cards: int = 2,
+    rag_max_tokens: int = 300,
+    rag_min_score: float = 0.50,
 ) -> SynthesisResult:
     """Iteratively synthesize Python test generators via Qwen with CPU slope feedback."""
     iso = worker or IsolatedWorker()
@@ -331,6 +345,10 @@ def run_generator_synthesis(
     previous = previous_iterations or []
     checked_inputs = seen_inputs if seen_inputs is not None else set()
     source_context = _bounded_source_diff(reference_src, variant_src)
+    loaded_bank = rag_bank
+    if loaded_bank is None and rag_index_path is not None:
+        loaded_bank = RagBank.load(Path(rag_index_path))
+    stmt_hash = statement_fingerprint(statement) if loaded_bank is not None else ""
     tot_in = 0
     tot_out = 0
 
@@ -352,6 +370,30 @@ def run_generator_synthesis(
             "tried_families": tried_families,
             "previous_attempts": [round_.to_dict() for round_ in history[-3:]],
         }
+        round_rag_ids: list[str] = []
+        retrieval_seconds = 0.0
+        if loaded_bank is not None:
+            retrieval_started = monotonic()
+            retrieved = retrieve_cards(
+                loaded_bank,
+                statement=statement,
+                reference_src=reference_src,
+                variant_src=variant_src,
+                suspect_card=card,
+                schema=profile.schema,
+                exclude_problem_id=problem_id,
+                exclude_statement_sha256=stmt_hash,
+                tried_families=tried_families,
+                max_cards=rag_max_cards,
+                max_tokens=rag_max_tokens,
+                min_score=rag_min_score,
+            )
+            if retrieved:
+                formatted_cards = format_retrieved_cards(retrieved, max_tokens=rag_max_tokens)
+                if formatted_cards:
+                    user_payload["rag_cards"] = formatted_cards
+                    round_rag_ids = [c["id"] for c in formatted_cards]
+            retrieval_seconds = round(monotonic() - retrieval_started, 6)
 
         if raw_replies is not None:
             if idx >= len(raw_replies):
@@ -419,6 +461,7 @@ def run_generator_synthesis(
         valid_inputs, validation_errors = _validate_case_list(raw_cases, profile)
 
         slope_samples: list[tuple[int, float, float]] = []
+        executed: dict[str, int] = {}
         round_hacked: list[str] = []
         observations: list[dict[str, Any]] = []
         checked_count = 0
@@ -455,6 +498,8 @@ def run_generator_synthesis(
             if ev.reference.verdict != "OK":
                 continue
             for v in ev.versions:
+                if v.verdict not in {"SKIPPED_BUDGET", "COMPILE_ERROR", "LAUNCH_ERROR"}:
+                    executed[v.version_id] = executed.get(v.version_id, 0) + 1
                 if v.version_id == target_version:
                     slope_samples.append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
                 if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
@@ -462,6 +507,7 @@ def run_generator_synthesis(
                     if _record_smaller_hack(result.hacked_inputs, v.version_id, data, v.verdict, v.reason):
                         result.provenance[v.version_id] = {
                             "family": family, "seed": round_seed, "hypothesis": hypothesis, "parameters": parameters,
+                            "card_ids": round_rag_ids,
                         }
 
         slope = cpu_growth(slope_samples, cpu_limit=cpu_limit)
@@ -498,10 +544,11 @@ def run_generator_synthesis(
         observations.sort(key=lambda item: (item["verdict"] == "OK", -item["bytes"]))
         result.iterations.append(SynthesisIteration(
             round_no, hypothesis, expected_verdict, len(raw_cases), len(valid_inputs),
-            hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
+            hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed, executed=executed,
             checked_count=checked_count, validation_errors=validation_errors,
             target_observations=observations[:4], feedback=feedback,
             parameters=parameters, duplicate_count=duplicate_count,
+            rag_card_ids=round_rag_ids, retrieval_seconds=retrieval_seconds,
         ))
 
     result.usage = QwenUsage(tot_in, tot_out, tot_in + tot_out)

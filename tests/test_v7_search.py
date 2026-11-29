@@ -31,7 +31,7 @@ class V7SearchTest(unittest.TestCase):
             task_report = report["tasks"]["Arbitrary"]
             for version in ("Arbitrary-1", "Arbitrary-2"):
                 candidate = task_report["versions"][version]["search_candidate"]
-                self.assertEqual(candidate["status"], "needs_confirmation")
+                self.assertEqual(candidate["status"], "confirmed")
                 self.assertEqual(candidate["variant_id"], version)
                 self.assertEqual(candidate["seed"], 17)
                 self.assertEqual(candidate["task_fingerprint"], task_report["task_fingerprint"])

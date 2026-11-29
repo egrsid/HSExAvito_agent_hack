@@ -39,6 +39,7 @@ class RunResult:
     system_cpu_s: float = 0.0
     stdout_bytes: bytes = b""
     stderr_bytes: bytes = b""
+    peak_rss_kib: int | None = None
 
 
 def _make_preexec(cpu_cap_seconds: int, memory_bytes: int | None):
@@ -239,6 +240,7 @@ def execute_command(
         return RunResult(
             status, returncode, cpu_time, wall_time, stdout_text, stderr_text,
             sig_num, reason, wall_timeout, rusage.ru_utime, rusage.ru_stime, stdout, stderr,
+            peak_rss_kib=rusage.ru_maxrss if sys.platform.startswith("linux") else None,
         )
 
 
