@@ -343,6 +343,10 @@ class TestV3EndToEndAutonomousRun(unittest.TestCase):
             self.assertEqual(report["tasks"]["P"]["versions"]["P-1"]["status"], "matched")
             # P-2 outputs (0, s) -> must be hacked as WA!
             self.assertEqual(report["tasks"]["P"]["versions"]["P-2"]["status"], "hacked")
+            from harness.replay import replay_candidate
+
+            manifest = report["tasks"]["P"]["versions"]["P-2"]["replay_manifest"]
+            self.assertIsNotNone(replay_candidate(Path(manifest), seconds=10).data)
             self.assertTrue((work / "report.json").is_file())
 
     def test_run_agent_cli_zero_llm_on_single_bundled_task(self):

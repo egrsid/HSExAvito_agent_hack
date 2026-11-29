@@ -14,6 +14,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from harness.run_budget import remaining
+
 if os.name == "posix":
     import resource
 
@@ -161,6 +163,9 @@ class IsolatedWorker:
         timeout_s: float = 2.0,
         max_output_bytes: int = 4_000_000,
     ) -> dict[str, Any]:
+        timeout_s = remaining(timeout_s)
+        if timeout_s <= 0:
+            return {"ok": False, "error": "round deadline exceeded before worker startup"}
         try:
             validate_program_ast(program)
         except ValueError as exc:
@@ -217,7 +222,7 @@ class IsolatedWorker:
                 except ProcessLookupError:
                     pass
 
-            timer = threading.Timer(max(0.05, timeout_s), kill_group)
+            timer = threading.Timer(remaining(timeout_s), kill_group)
             timer.daemon = True
             timer.start()
             try:
