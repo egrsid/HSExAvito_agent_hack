@@ -415,9 +415,9 @@ def run_autonomous_pipeline(
         return report
 
     # =========================================================================
-    # PASS 1 (Fair fast sweep across ALL tasks: first 50% of budget when >1 task)
+    # PASS 1 (Fair fast sweep across ALL tasks: first 75% of budget when >1 task)
     # =========================================================================
-    pass1_end = deadline if len(catalog_items) == 1 else started + seconds * 0.50
+    pass1_end = deadline if len(catalog_items) == 1 else started + seconds * 0.75
 
     for task_idx, (pid, version_ids) in enumerate(catalog_items):
         remaining_p1 = max(0.0, pass1_end - monotonic())
@@ -440,7 +440,8 @@ def run_autonomous_pipeline(
             cards[spec.version_id] = card
             outcomes[spec.version_id].suspect_signals = [s.code for s in card.signals]
 
-        # Phase 0: Profile + self-check
+        # Phase 0: Profile + self-check (allow up to 45s for loaded Qwen server)
+        boot_window = min(max(30.0, (task_deadline - monotonic()) * 0.65), max(5.0, deadline - monotonic() - 5.0))
         profile, self_check_errors = _resolve_profile(
             pid,
             task_dir,
@@ -451,7 +452,7 @@ def run_autonomous_pipeline(
             mode=mode,
             budget=budget,
             worker=worker,
-            deadline=min(task_deadline, monotonic() + max(10.0, (task_deadline - monotonic()) * 0.35)),
+            deadline=min(deadline, monotonic() + boot_window),
             bootstrap_replies=bootstrap_replies,
         )
 
@@ -517,45 +518,7 @@ def run_autonomous_pipeline(
             # Never trust mutated/fuzzed/synthesized inputs if no input validator succeeded!
             has_validator = profile.input_trust != "uncertain"
 
-            # Phase 2A+: Qwen Edge-Case Sniper (1 fast call per unseen task in full mode!)
-            if (
-                has_validator
-                and mode == "full"
-                and profile.source != "contest"
-                and (budget.total_limit != 0 or (edge_case_replies and pid in edge_case_replies))
-                and monotonic() < task_deadline
-                and any(o.status != "hacked" for o in ctx.outcomes.values())
-                and not (bootstrap_replies and pid in bootstrap_replies and synth_replies)
-            ):
-                edge_inputs, _ = synthesize_edge_cases_with_qwen(
-                    pid,
-                    statement,
-                    ref_src,
-                    profile,
-                    budget=budget if not (edge_case_replies and pid in edge_case_replies) else None,
-                    worker=worker,
-                    seed=seed,
-                    deadline=min(task_deadline, monotonic() + max(8.0, (task_deadline - monotonic()) * 0.25)),
-                    raw_reply=(edge_case_replies or {}).get(pid),
-                )
-                for e_idx, e_bytes in enumerate(edge_inputs):
-                    if monotonic() >= task_deadline:
-                        break
-                    open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
-                    if not open_v:
-                        break
-                    ev = runner.evaluate_input(
-                        pid,
-                        e_bytes,
-                        input_name=f"edge:{e_idx+1}",
-                        versions=open_v,
-                        checker=profile.checker,
-                        validate=None,
-                        deadline=task_deadline,
-                    )
-                    apply_evaluation(ctx, ev, e_bytes, phase="phase2_edge_cases", strategy="qwen_edge_sniper")
-
-            # Phase 2B: Universal 0-token fuzzer (batch validated!)
+            # Phase 2B: Universal 0-token fuzzer FIRST (fast, 0 tokens, batch validated!)
             if has_validator and monotonic() < task_deadline and any(o.status != "hacked" for o in ctx.outcomes.values()):
                 for f_idx, cand_bytes in enumerate(
                     generate_universal_cases(
@@ -583,6 +546,44 @@ def run_autonomous_pipeline(
                         deadline=task_deadline,
                     )
                     apply_evaluation(ctx, ev, cand_bytes, phase="phase2_fuzzer", strategy="universal_fuzzer")
+
+            # Phase 2A+: Qwen Edge-Case Sniper (only when task still has >= 18s left and open versions)
+            if (
+                has_validator
+                and mode == "full"
+                and profile.source != "contest"
+                and (budget.total_limit != 0 or (edge_case_replies and pid in edge_case_replies))
+                and (task_deadline - monotonic() >= 18.0 or (edge_case_replies and pid in edge_case_replies))
+                and any(o.status != "hacked" for o in ctx.outcomes.values())
+                and not (bootstrap_replies and pid in bootstrap_replies and synth_replies)
+            ):
+                edge_inputs, _ = synthesize_edge_cases_with_qwen(
+                    pid,
+                    statement,
+                    ref_src,
+                    profile,
+                    budget=budget if not (edge_case_replies and pid in edge_case_replies) else None,
+                    worker=worker,
+                    seed=seed,
+                    deadline=min(task_deadline, monotonic() + max(15.0, (task_deadline - monotonic()) * 0.45)),
+                    raw_reply=(edge_case_replies or {}).get(pid),
+                )
+                for e_idx, e_bytes in enumerate(edge_inputs):
+                    if monotonic() >= task_deadline:
+                        break
+                    open_v = [vid for vid, o in ctx.outcomes.items() if o.status != "hacked"]
+                    if not open_v:
+                        break
+                    ev = runner.evaluate_input(
+                        pid,
+                        e_bytes,
+                        input_name=f"edge:{e_idx+1}",
+                        versions=open_v,
+                        checker=profile.checker,
+                        validate=None,
+                        deadline=task_deadline,
+                    )
+                    apply_evaluation(ctx, ev, e_bytes, phase="phase2_edge_cases", strategy="qwen_edge_sniper")
 
         # Phase 3 (Pass 1): First synthesis round (requires validated input profile!)
         if mode in {"full", "baseline-raw"} and profile.input_trust != "uncertain" and monotonic() < task_deadline:

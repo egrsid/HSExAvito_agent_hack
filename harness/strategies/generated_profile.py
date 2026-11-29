@@ -37,7 +37,7 @@ BOOTSTRAP_SYSTEM_PROMPT = """Построй профиль олимпиадно�
 
 Правила для validate_py (ОБЯЗАТЕЛЬНО):
 1) Напиши быструю чистую Python-функцию `def validate_input(text):` (бросай `ValueError` при нарушении, возвращай `None` при успехе). Поле `input_schema` оставь `null` — используй обычный Python, он надёжнее для условных форматов (например `N=0` без следующей строки, токен `null`, мульти-тесты `t`, деревья, геометрия).
-2) Сверь точный порядок чтения ввода с `reference_code`! Проверяй границы всех чисел, счётчики, сумму `sum(n)` по тестам, уникальность, отсутствие лишних/недостающих токенов и структурные гарантии условия (связность/дерево проверяй за O(N); O(N^2)-проверку вроде непересечения делай для N<=500 и быстрой сеткой/интервалами для больших N).
+2) Сверь точный порядок чтения ввода с `reference_code`! ВСЕГДА разбирай ввод по токенам (`tokens = text.split()`), как `cin >>` в C++ — не требуй жёстких переносов строк (например, `N` и `root` могут стоять в одной строке или на разных), кроме задач на строки с пробелами или пустую строку при `N=0`. Проверяй границы всех чисел, счётчики, сумму `sum(n)` по тестам, уникальность, отсутствие лишних/недостающих токенов и структурные гарантии условия (связность/дерево проверяй за O(N); O(N^2)-проверку вроде непересечения делай для N<=500 и быстрой сеткой/интервалами для больших N).
 3) Дай 2-4 коротких `invalid_inputs`, нарушающих по одному ограничению. Никакой сети, файлов, os/sys/open.
 
 Правила для ответа (`answer_kind` и `check_py`):
@@ -217,8 +217,10 @@ def _parse_profile(
     source = parsed.get("validate_py") or ""
     if not isinstance(source, str) or (not source.strip() and schema is None):
         raise ValueError("Missing input schema or validator")
-    extension = _worker_validator(worker, GeneratedProgram(source, "validate_input"), deadline) if source.strip() else None
-    batch_ext = _worker_batch_validator(worker, source, deadline) if source.strip() else None
+    # IMPORTANT: Never bake Phase-0 bootstrap deadline into runtime profile.validate/checker!
+    # Runtime calls use a fresh per-call timeout so the profile stays alive across Phases 2-4.
+    extension = _worker_validator(worker, GeneratedProgram(source, "validate_input"), None) if source.strip() else None
+    batch_ext = _worker_batch_validator(worker, source, None) if source.strip() else None
 
     def validate(data: bytes) -> None:
         if schema is not None:
@@ -250,7 +252,7 @@ def _parse_profile(
     elif answer_kind in WITNESS_KINDS:
         witness_source = parsed.get("check_py")
         if isinstance(witness_source, str) and witness_source.strip():
-            cand_checker = _worker_checker(worker, GeneratedProgram(witness_source, "check_output"), deadline)
+            cand_checker = _worker_checker(worker, GeneratedProgram(witness_source, "check_output"), None)
             if answer_kind == "float_witness":
                 cand_checker = check_float_witness(cand_checker, eps, tolerance)
             try:
@@ -340,7 +342,7 @@ def bootstrap_profile_with_qwen(
         reservation = None
         if raw_replies is None and request is None and budget is not None:
             est_in = estimate_tokens(BOOTSTRAP_SYSTEM_PROMPT) + estimate_tokens(payload)
-            reservation = budget.reserve(est_in, 3072)
+            reservation = budget.reserve(est_in, 1800)
             if reservation is None:
                 errors.append("Token budget exhausted during profile bootstrap")
                 break
@@ -352,8 +354,9 @@ def bootstrap_profile_with_qwen(
             elif request is not None:
                 raw = request(BOOTSTRAP_SYSTEM_PROMPT, payload, deadline)
             else:
-                timeout = 120.0 if deadline is None else max(0.05, min(120.0, (deadline - monotonic() - 1) / 2))
-                raw = call_qwen(BOOTSTRAP_SYSTEM_PROMPT, payload, max_tokens=3072, timeout=timeout)
+                remaining = 90.0 if deadline is None else max(0.05, deadline - monotonic() - 1.0)
+                timeout = min(90.0, remaining)
+                raw = call_qwen(BOOTSTRAP_SYSTEM_PROMPT, payload, max_tokens=1800, timeout=timeout)
             usage = QwenUsage.from_dict(raw.get("usage"))
             parsed, _ = extract_json_content(raw)
             profile, controls = _parse_profile(problem_id, parsed, statement, iso, deadline, reference_output)

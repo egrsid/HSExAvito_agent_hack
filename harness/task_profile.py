@@ -292,25 +292,37 @@ def answer_format(statement: str) -> tuple[AnswerKind, float | None, FloatTolera
 def self_check(profile: TaskProfile, controls: ProfileControls, *, deadline: float | None = None) -> list[str]:
     """Verify input validator and output checker against positive and negative controls."""
     errors: list[str] = []
-    for idx, data in enumerate(controls.valid_inputs):
-        if deadline is not None and monotonic() >= deadline:
-            return [*errors, "Profile self-check exceeded deadline"]
-        try:
-            validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"valid_input[{idx}] rejected: {exc}")
+    if profile.validate_batch is not None:
+        all_inputs = [*controls.valid_inputs, *controls.invalid_inputs]
+        n_valid = len(controls.valid_inputs)
+        if all_inputs:
+            batch_errs = profile.validate_batch(all_inputs)
+            for idx, err in enumerate(batch_errs[:n_valid]):
+                if err is not None:
+                    errors.append(f"valid_input[{idx}] rejected: {err}")
+            for idx, err in enumerate(batch_errs[n_valid:]):
+                if err is None:
+                    errors.append(f"invalid_input[{idx}] was unexpectedly accepted")
+    else:
+        for idx, data in enumerate(controls.valid_inputs):
+            if deadline is not None and monotonic() >= deadline:
+                return [*errors, "Profile self-check exceeded deadline"]
+            try:
+                validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"valid_input[{idx}] rejected: {exc}")
 
-    for idx, data in enumerate(controls.invalid_inputs):
-        if deadline is not None and monotonic() >= deadline:
-            return [*errors, "Profile self-check exceeded deadline"]
-        try:
-            validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-        except ValueError:
-            continue
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"invalid_input[{idx}] validation was inconclusive: {exc}")
-            continue
-        errors.append(f"invalid_input[{idx}] was unexpectedly accepted")
+        for idx, data in enumerate(controls.invalid_inputs):
+            if deadline is not None and monotonic() >= deadline:
+                return [*errors, "Profile self-check exceeded deadline"]
+            try:
+                validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+            except ValueError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"invalid_input[{idx}] validation was inconclusive: {exc}")
+                continue
+            errors.append(f"invalid_input[{idx}] was unexpectedly accepted")
 
     for idx, case in enumerate(controls.output_cases):
         if deadline is not None and monotonic() >= deadline:
