@@ -29,10 +29,15 @@ class QwenUsage:
     def from_dict(cls, data: dict[str, Any] | None) -> "QwenUsage":
         if not isinstance(data, dict):
             return cls()
-        pt = int(data.get("prompt_tokens") or 0)
-        ct = int(data.get("completion_tokens") or 0)
-        tt = int(data.get("total_tokens") or (pt + ct))
-        return cls(prompt_tokens=pt, completion_tokens=ct, total_tokens=tt)
+        def read_tokens(field: str) -> int:
+            try:
+                return max(0, int(data.get(field) or 0))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        pt = read_tokens("prompt_tokens")
+        ct = read_tokens("completion_tokens")
+        return cls(prompt_tokens=pt, completion_tokens=ct, total_tokens=read_tokens("total_tokens") or pt + ct)
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -42,14 +47,27 @@ class QwenUsage:
         }
 
 
+def message_content(raw_reply: dict[str, Any]) -> str:
+    """Read the text of the first provider choice."""
+    try:
+        content = raw_reply["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Qwen reply has no message content") from exc
+    if not isinstance(content, str):
+        raise ValueError("Expected string message content from Qwen")
+    return content
+
+
+def prompt_only_usage(estimated_input: int) -> QwenUsage:
+    """Estimate prompt usage when a request returns no completion."""
+    return QwenUsage(prompt_tokens=estimated_input, total_tokens=estimated_input)
+
+
 def extract_json_content(raw_reply: dict[str, Any]) -> tuple[dict[str, Any], QwenUsage]:
     """Extract parsed JSON payload and token usage from an OpenAI-compatible reply or raw dict."""
     usage = QwenUsage.from_dict(raw_reply.get("usage") if isinstance(raw_reply, dict) else None)
     if isinstance(raw_reply, dict) and "choices" in raw_reply:
-        content = raw_reply["choices"][0]["message"]["content"]
-        if not isinstance(content, str):
-            raise ValueError("Expected string message content from Qwen")
-        text = content.strip()
+        text = message_content(raw_reply).strip()
         if text.startswith("```"):
             lines = text.splitlines()
             if len(lines) >= 2 and lines[-1].strip() == "```":

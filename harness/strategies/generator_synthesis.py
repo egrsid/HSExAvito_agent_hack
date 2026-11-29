@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from hashlib import sha256
+import ast
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from typing import Any
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.isolated_worker import GeneratedProgram, IsolatedWorker, checked_call
-from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
+from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content, message_content, prompt_only_usage
 from harness.strategies.rag_bank import RagBank, statement_fingerprint
 from harness.strategies.rag_retriever import format_retrieved_cards, retrieve_cards
 from harness.strategies.signals import CpuSlopeReport, SuspectCard, cpu_growth
@@ -52,50 +53,55 @@ EDGE_CASE_SYSTEM_PROMPT = (
     "(stdlib random.Random, без os/open/subprocess)."
 )
 
-_PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_FENCE_RE = re.compile(r"^[ \t]*```([a-z]*)[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$",
+                       re.DOTALL | re.IGNORECASE | re.MULTILINE)
+
+
+def _literal_metadata(prefix: str) -> dict[str, Any]:
+    if len(prefix) > 16_384:
+        return {}
+    candidates = [match.group(2).strip() for match in _FENCE_RE.finditer(prefix) if match.group(1).lower() == "json"]
+    start, end = prefix.find("{"), prefix.rfind("}")
+    if 0 <= start < end:
+        candidates.append(prefix[start : end + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except (json.JSONDecodeError, RecursionError):
+            try:
+                value = ast.literal_eval(candidate)
+            except (ValueError, SyntaxError, RecursionError):
+                continue
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 def _parse_generator_reply(raw: dict[str, Any]) -> tuple[dict[str, Any], QwenUsage]:
+    usage = QwenUsage.from_dict(raw.get("usage"))
     try:
-        parsed, usage = extract_json_content(raw)
-        if parsed.get("generator_py") or parsed.get("cases"):
-            return parsed, usage
-    except Exception:
-        parsed = {}
-        usage = QwenUsage.from_dict(raw.get("usage") if isinstance(raw, dict) else None)
-
-    content = ""
-    if isinstance(raw, dict) and "choices" in raw:
-        msg = raw["choices"][0]["message"]["content"]
-        if isinstance(msg, str):
-            content = msg
-    for match in _PY_FENCE_RE.finditer(content):
-        code = match.group(1).strip()
-        if "def generate" in code:
-            prefix = content[: match.start()].strip()
-            meta = dict(parsed)
-            if not meta and prefix:
-                for jm in _JSON_FENCE_RE.finditer(prefix):
-                    try:
-                        obj = json.loads(jm.group(1).strip())
-                        if isinstance(obj, dict):
-                            meta = obj
-                            break
-                    except Exception:
-                        pass
-                if not meta and "{" in prefix and "}" in prefix:
-                    try:
-                        obj = json.loads(prefix[prefix.find("{") : prefix.rfind("}") + 1])
-                        if isinstance(obj, dict):
-                            meta = obj
-                    except Exception:
-                        pass
-            meta["generator_py"] = code
-            return meta, usage
-    if parsed:
+        parsed, _ = extract_json_content(raw)
+    except (ValueError, RecursionError):
+        parsed = None
+    if parsed and (parsed.get("generator_py") or parsed.get("cases")):
         return parsed, usage
-    return extract_json_content(raw)
+
+    if "choices" in raw:
+        content = message_content(raw)
+        for match in _FENCE_RE.finditer(content):
+            if match.group(1).lower() not in {"python", "py", ""}:
+                continue
+            code = match.group(2).strip()
+            try:
+                tree = ast.parse(code)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            if any(isinstance(node, ast.FunctionDef) and node.name == "generate" for node in tree.body):
+                meta = parsed or _literal_metadata(content[:match.start()].strip())
+                return {**meta, "generator_py": code}, usage
+    if parsed is not None:
+        return parsed, usage
+    raise ValueError("Qwen reply contains neither a JSON object nor a Python generate function")
 
 
 @dataclass
@@ -268,11 +274,11 @@ def synthesize_edge_cases_with_qwen(
             if reservation is None:
                 return [], QwenUsage()
         try:
-            timeout = 60.0 if deadline is None else max(5.0, min(60.0, deadline - monotonic() - 1.0))
+            timeout = 60.0 if deadline is None else min(60.0, deadline - monotonic())
             raw = call_qwen(EDGE_CASE_SYSTEM_PROMPT, user_payload, max_tokens=1536, timeout=timeout)
         except Exception:  # noqa: BLE001
             if reservation is not None and budget is not None:
-                budget.reconcile(reservation, None)
+                budget.reconcile(reservation, prompt_only_usage(reservation.estimated_input))
             return [], QwenUsage()
     else:
         raw = raw_reply
@@ -281,7 +287,7 @@ def synthesize_edge_cases_with_qwen(
         parsed, usage = _parse_generator_reply(raw)
     except Exception:  # noqa: BLE001
         if reservation is not None and budget is not None:
-            budget.reconcile(reservation, None)
+            budget.reconcile(reservation, QwenUsage.from_dict(raw.get("usage")))
         return [], QwenUsage()
 
     if reservation is not None and budget is not None:
@@ -396,6 +402,9 @@ def run_generator_synthesis(
             raw = raw_replies[idx]
             reservation = None
         else:
+            api_timeout = 90.0 if deadline is None else min(90.0, deadline - monotonic())
+            if api_timeout <= 0:
+                break
             est_in = estimate_tokens(GENERATOR_SYSTEM_PROMPT) + estimate_tokens(user_payload)
             if budget is not None:
                 reservation = budget.reserve(est_in, 2048)
@@ -407,15 +416,10 @@ def run_generator_synthesis(
             else:
                 reservation = None
             try:
-                api_timeout = 90.0 if deadline is None else min(90.0, deadline - monotonic())
-                if api_timeout <= 0:
-                    if reservation is not None:
-                        budget.reconcile(reservation, None)
-                    break
                 raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048, timeout=api_timeout)
             except Exception as exc:  # noqa: BLE001
                 if reservation is not None:
-                    budget.reconcile(reservation, None)
+                    budget.reconcile(reservation, prompt_only_usage(reservation.estimated_input))
                 result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"API error: {exc}"))
                 continue
 
@@ -423,7 +427,7 @@ def run_generator_synthesis(
             parsed, usage = _parse_generator_reply(raw)
         except Exception as exc:  # noqa: BLE001
             if raw_replies is None and budget is not None and reservation is not None:
-                budget.reconcile(reservation, None)
+                budget.reconcile(reservation, QwenUsage.from_dict(raw.get("usage")))
             result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"JSON parse error: {exc}"))
             continue
 

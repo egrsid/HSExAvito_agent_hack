@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 from math import isfinite
 from pathlib import Path
 
@@ -24,6 +25,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect", choices=("WA", "RE", "TLE", "MLE"), help="Expected verdict for --confirm")
     parser.add_argument("--allow-mle", action="store_true", help="Enable Linux MLE only when accepted by the contest rules")
     parser.add_argument("--work", type=Path, default=Path("work/agent-v3"), help="Working directory for cache/journal/report.json")
+    parser.add_argument("--export-zip", type=Path, help="Output ZIP, defaults to <work>/submission_latest.zip")
+    parser.add_argument("--rag-index", type=Path, help="Optional RAG card index for generator synthesis")
     parser.add_argument("--seconds", type=float, default=180.0, help="Overall wall-clock time budget in seconds")
     parser.add_argument("--token-budget", type=int, default=100_000, help="Total LLM token cap (0 for zero-LLM local mode)")
     parser.add_argument("--mode", choices=("full", "zero-llm", "baseline-raw"), default="full")
@@ -52,17 +55,33 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Specify a problems path or --replay")
     if bool(args.confirm) != bool(args.expect) or (args.confirm and len(args.version or []) != 1):
         raise SystemExit("--confirm requires --expect and exactly one --version")
+    received_signal: int | None = None
+
+    def interrupt(signum: int, _frame: object) -> None:
+        nonlocal received_signal
+        if received_signal is None:
+            received_signal = signum
+            raise KeyboardInterrupt(signum)
+
+    handlers = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:
         candidate = (args.confirm.read_bytes(), args.expect) if args.confirm else None
         report = run_autonomous_pipeline(
             args.problems, args.work, seconds=args.seconds, token_budget=args.token_budget,
             mode=args.mode, seed=args.seed, max_fuzzer_cases=args.max_fuzzer_cases,
             max_synth_iters=args.max_synth_iters, compiler=args.compiler, versions=args.version,
-            candidate=candidate, allow_mle=args.allow_mle,
+            candidate=candidate, allow_mle=args.allow_mle, export_zip=args.export_zip, rag_index=args.rag_index,
         )
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
+    except KeyboardInterrupt:
+        return 128 + (received_signal or signal.SIGINT)
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
+    if received_signal is not None:
+        return 128 + received_signal
     return 0 if report["summary"]["hacked_total"] > 0 else 1
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from hashlib import sha256
 from math import isfinite
 import os
@@ -14,7 +15,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
+from signal import SIGINT
 from typing import Any, Literal
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from countertests import save_candidate
 from harness.catalog import discover_catalog
@@ -27,12 +30,14 @@ from harness.runner.executor import CHILD_ENV_KEYS
 from harness.runner.limits import ProblemLimits
 from harness.strategies.generated_profile import bootstrap_profile_with_qwen
 from harness.strategies.generator_synthesis import (
+    SynthesisIteration,
     run_generator_synthesis,
     synthesize_edge_cases_with_qwen,
 )
 from harness.strategies.isolated_worker import IsolatedWorker
 from harness.strategies.mutations import apply_mutations
-from harness.strategies.qwen_client import QWEN_MODEL, call_qwen, extract_json_content
+from harness.strategies.rag_bank import RagBank
+from harness.strategies.qwen_client import QWEN_MODEL, QwenUsage, call_qwen, extract_json_content, prompt_only_usage
 from harness.strategies.search_artifacts import candidate_record, task_fingerprint
 from harness.strategies.signals import SuspectCard, analyze_variant, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
@@ -145,7 +150,7 @@ class _TaskContext:
     profile_replies: list[dict[str, Any]] = field(default_factory=list)
     seen: set[bytes] = field(default_factory=set)
     restored_profile: dict[str, Any] | None = None
-    synthesis_rounds: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    synthesis_rounds: dict[str, list[SynthesisIteration]] = field(default_factory=dict)
     task_status: str = "completed"
     seen_inputs: set[str] = field(default_factory=set)
 
@@ -180,6 +185,59 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _export_submission_zip(
+    contexts: dict[str, _TaskContext], zip_path: Path, max_bytes: int = 15 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Publish a complete ZIP that fits the submission cap, keeping the prior file on failure."""
+    entries = {
+        out.version_id: Path(out.input_path)
+        for ctx in contexts.values()
+        for out in ctx.outcomes.values()
+        if out.status == "hacked" and out.input_path and Path(out.input_path).is_file()
+    }
+    empty_size = 22  # EOCD record of a ZIP with no entries and no archive comment.
+    if max_bytes < empty_size:
+        raise ValueError("Submission ZIP cap is smaller than an empty ZIP")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write_archive(destination: Path | BytesIO, versions: list[str]) -> None:
+        with ZipFile(destination, "w", compression=ZIP_DEFLATED, compresslevel=9, allowZip64=False) as archive:
+            for vid in versions:
+                archive.write(entries[vid], f"{vid}.in")
+
+    with NamedTemporaryFile(dir=zip_path.parent, prefix=f".{zip_path.name}.", suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        selected = sorted(entries)
+        write_archive(temporary, selected)
+        size = temporary.stat().st_size
+        if size > max_bytes:
+            # Without ZIP64, archived members add independently to the empty archive size.
+            selected = []
+            size = empty_size
+            for vid in sorted(entries):
+                with BytesIO() as standalone:
+                    write_archive(standalone, [vid])
+                    contribution = standalone.tell() - empty_size
+                if size + contribution <= max_bytes:
+                    selected.append(vid)
+                    size += contribution
+            write_archive(temporary, selected)
+            size = temporary.stat().st_size
+            if size > max_bytes:
+                raise ValueError("Submission ZIP exceeds the configured size cap")
+        os.replace(temporary, zip_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {
+        "path": str(zip_path),
+        "bytes": size,
+        "max_bytes": max_bytes,
+        "versions": selected,
+        "omitted_versions": sorted(entries.keys() - set(selected)),
+    }
 
 
 def _explicit_empty_array(profile: TaskProfile) -> TaskProfile:
@@ -261,11 +319,10 @@ def _resolve_profile(
             try:
                 with within(until):
                     raw = call_qwen(prompt, payload, max_tokens=1800, timeout=90.0)
-                _, usage = extract_json_content(raw)
             except Exception:
-                budget.reconcile(reservation, None)
+                budget.reconcile(reservation, prompt_only_usage(reservation.estimated_input))
                 raise
-            budget.reconcile(reservation, usage)
+            budget.reconcile(reservation, QwenUsage.from_dict(raw.get("usage")))
         replies.append(raw)
         return raw
 
@@ -314,15 +371,15 @@ def _run_raw_baseline(
         if res is None:
             return {}
         try:
-            timeout = 90.0 if deadline is None else max(5.0, min(90.0, deadline - monotonic() - 1.0))
+            timeout = 90.0 if deadline is None else min(90.0, deadline - monotonic())
             raw = call_qwen(sys_prompt, user_payload, max_tokens=2048, timeout=timeout)
         except ValueError:
-            budget.reconcile(res, None)
+            budget.reconcile(res, prompt_only_usage(res.estimated_input))
             return {}
         try:
             parsed, usage = extract_json_content(raw)
         except Exception:  # noqa: BLE001
-            budget.reconcile(res, None)
+            budget.reconcile(res, QwenUsage.from_dict(raw.get("usage")))
             return {}
         budget.reconcile(res, usage)
     else:
@@ -374,6 +431,8 @@ def run_autonomous_pipeline(
     versions: list[str] | None = None,
     candidate: tuple[bytes, str] | None = None,
     allow_mle: bool = False,
+    export_zip: Path | None = None,
+    rag_index: Path | None = None,
 ) -> dict[str, Any]:
     """Run a quick local sweep, refinement, and calibrated resource checks."""
     if not isfinite(seconds) or seconds <= 0:
@@ -408,6 +467,14 @@ def run_autonomous_pipeline(
     catalog_items = list(catalog.items())
     contexts: dict[str, _TaskContext] = {}
     report_path = work_dir / "report.json"
+    zip_path = Path(export_zip).resolve() if export_zip is not None else work_dir / "submission_latest.zip"
+    if zip_path == report_path or zip_path.is_relative_to(work_dir / "candidates"):
+        raise ValueError("Submission ZIP must have a separate output path")
+    rag_index = Path(rag_index).resolve() if rag_index is not None else None
+    rag_bank = RagBank.load(rag_index) if rag_index is not None else None
+    zip_state: tuple[str, ...] | None = None
+    zip_metadata: dict[str, Any] = {}
+    interrupted_by: int | None = None
     previous = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
     old_root = previous.get("metadata", {}).get("problems_path")
     if previous and (not old_root or Path(old_root).resolve() != problems_path):
@@ -531,6 +598,14 @@ def run_autonomous_pipeline(
                 reject(out, phase, f"{v.verdict}: {v.reason}")
 
     def persist_and_build_report() -> dict[str, Any]:
+        nonlocal zip_state, zip_metadata
+        confirmed_paths = tuple(sorted(
+            out.input_path for ctx in contexts.values() for out in ctx.outcomes.values()
+            if out.status == "hacked" and out.input_path and Path(out.input_path).is_file()
+        ))
+        if zip_state != confirmed_paths or not zip_path.is_file():
+            zip_metadata = _export_submission_zip(contexts, zip_path)
+            zip_state = confirmed_paths
         task_reports: dict[str, Any] = {}
         phase_counts: dict[str, int] = {}
         verdict_counts: dict[str, int] = {}
@@ -567,7 +642,10 @@ def run_autonomous_pipeline(
                 "self_check_errors": ctx.self_check_errors,
                 "task_fingerprint": ctx.fingerprint,
                 "observations": ctx.observations[-25:],
-                "synthesis_rounds": ctx.synthesis_rounds,
+                "synthesis_rounds": {
+                    vid: [iteration.to_dict() for iteration in iterations]
+                    for vid, iterations in ctx.synthesis_rounds.items()
+                },
                 "fingerprint": ctx.fingerprint,
                 "limits": {"cpu_seconds": cpu_limit, "memory_mib": ctx.limits.memory_mib},
                 "versions": {vid: out.to_dict() for vid, out in ctx.outcomes.items()},
@@ -590,8 +668,11 @@ def run_autonomous_pipeline(
                 "problems_path": str(problems_path),
                 "elapsed_seconds": round(monotonic() - started, 3),
                 "environment": environment,
+                "interrupted_by": interrupted_by,
+                "rag_index": str(rag_index) if rag_index is not None else None,
             },
             "summary": {
+                "submission_zip": zip_metadata,
                 "total_tasks": len(catalog),
                 "total_versions": total_versions,
                 "hacked_total": hacked_total,
@@ -608,7 +689,7 @@ def run_autonomous_pipeline(
     def open_versions(ctx: _TaskContext) -> list[str]:
         return [vid for vid, out in ctx.outcomes.items() if out.status != "hacked"]
 
-    def restore(ctx: _TaskContext) -> None:
+    def restore(ctx: _TaskContext, *, after_interrupt: bool = False) -> None:
         old_task = previous.get("tasks", {}).get(ctx.pid, {})
         if old_task.get("fingerprint") not in {None, ctx.fingerprint}:
             raise ValueError(f"Task {ctx.pid} changed. Select a new work directory")
@@ -617,12 +698,16 @@ def run_autonomous_pipeline(
         for vid, out in ctx.outcomes.items():
             old = old_versions.get(vid, {}) if old_task.get("fingerprint") == ctx.fingerprint else {}
             old_path = old.get("replay_manifest")
-            out.counters.update(old.get("counters", {}))
-            out.rejected.extend(old.get("rejected", []))
-            out.elapsed_seconds = old.get("elapsed_seconds", 0.0)
-            out.tokens = old.get("tokens", 0)
-            out.max_cpu_ratio = old.get("max_cpu_ratio", 0.0)
-            out.max_cand_cpu = old.get("max_cand_cpu", 0.0)
+            if after_interrupt:
+                if out.status == "hacked" and out.input_path:
+                    continue
+            else:
+                out.counters.update(old.get("counters", {}))
+                out.rejected.extend(old.get("rejected", []))
+                out.elapsed_seconds = old.get("elapsed_seconds", 0.0)
+                out.tokens = old.get("tokens", 0)
+                out.max_cpu_ratio = old.get("max_cpu_ratio", 0.0)
+                out.max_cand_cpu = old.get("max_cand_cpu", 0.0)
             cached = [Path(old_path)] if old_path else []
             cached.extend(sorted((work_dir / "candidates").glob(f"*/{vid}.json")))
             for manifest in dict.fromkeys(cached):
@@ -765,56 +850,90 @@ def run_autonomous_pipeline(
                 break
             evaluate_case(ctx, data, "phase2_fuzzer", "universal_fuzzer", probe_until, until, prevalidated=True, count=False)
 
-    def model_round(ctx: _TaskContext, until: float) -> None:
+    resource_signals = {
+        "QUADRATIC_ALLOCATION", "HIGHER_LOOP_DEPTH", "PYTHON_SLOW_IO", "UNVISITED_GRAPH_TRAVERSAL",
+        "QUADRATIC_INSORT_OR_INSERT", "LARGE_2D_ALLOC_MLE", "RECURSION_DEPTH_RISK",
+    }
+    model_visits: dict[str, int] = {}
+
+    def priority(ctx: _TaskContext, vid: str) -> tuple[int, int, int, str]:
+        signals = ctx.cards[vid].signals
+        logical = [sig for sig in signals if sig.code not in resource_signals | {"SUSPECT_CONSTANTS", "BUFFER_BOUND"}]
+        resource = any(sig.code in resource_signals for sig in signals)
+        group = 0 if logical else 1 if resource else 2
+        strong = sum(sig.severity == "high" for sig in logical)
+        return model_visits.get(vid, 0), group, -strong, vid
+
+    def model_round(ctx: _TaskContext, until: float) -> bool:
         if ctx.profile.input_trust == "uncertain":
-            return
-        pending = open_versions(ctx)
+            return False
+        made_progress = False
+        pending = sorted(open_versions(ctx), key=lambda vid: priority(ctx, vid))
         for index, vid in enumerate(pending):
             now = monotonic()
             if now >= until or ctx.outcomes[vid].status == "hacked":
                 continue
-            saved_replies = (synth_replies or {}).get(vid) if mode != "baseline-raw" else (raw_replies or {}).get(vid)
+            history = ctx.synthesis_rounds.get(vid, [])
+            raw_reply = (raw_replies or {}).get(vid)
+            saved_replies = (synth_replies or {}).get(vid) if mode == "full" else None
+            if saved_replies is not None and len(history) >= len(saved_replies):
+                continue
+            if mode == "baseline-raw" and model_visits.get(vid):
+                continue
+            recorded = saved_replies is not None or (mode == "baseline-raw" and raw_reply is not None)
             rem = until - now
-            if saved_replies is None and rem < 12.0:
-                break
-            min_slice = 35.0 if saved_replies is None else 0.0
+            if not recorded and (rem < 15.0 or not budget.can_afford(1, 1)):
+                continue
+            min_slice = 45.0 if not recorded else 0.0
             slice_end = min(until, now + max(rem / (len(pending) - index), min_slice))
-            probe_end = min(slice_end, now + max((slice_end - now) * 0.85, min(30.0, slice_end - now)))
+            probe_end = min(slice_end, now + max((slice_end - now) * 0.85, min_slice))
             versions = open_versions(ctx)
             out = ctx.outcomes[vid]
-            before = budget.committed_input + budget.committed_output
+            calls_before = budget.calls
+            tokens_before = budget.committed_input + budget.committed_output
             phase = "phase3_raw_baseline" if mode == "baseline-raw" else "phase3_synthesis"
+            attempted = False
             with within(probe_end):
                 if mode == "baseline-raw":
                     found = _run_raw_baseline(
                         ctx.pid, vid, ctx.statement, ctx.ref_src, ctx.var_sources[vid], ctx.profile, runner,
-                        versions, budget, deadline=probe_end, raw_reply=(raw_replies or {}).get(vid),
+                        versions, budget, deadline=probe_end, raw_reply=raw_reply,
                     )
+                    attempted = recorded or budget.calls > calls_before
                 else:
-                    saved_replies = (synth_replies or {}).get(vid)
                     rep = run_generator_synthesis(
                         ctx.pid, vid, ctx.statement, ctx.ref_src, ctx.var_sources[vid], ctx.cards[vid], ctx.profile,
-                        runner, open_versions=versions, budget=budget if saved_replies is None else None,
-                        worker=worker, max_iterations=max_synth_iters, seed=seed, deadline=probe_end,
-                        raw_replies=saved_replies, seen_inputs=ctx.seen_inputs,
+                        runner, open_versions=versions, budget=None if recorded else budget,
+                        worker=worker, max_iterations=max_synth_iters if recorded else min(
+                            max_synth_iters, max(1, int((probe_end - now) // 45.0)),
+                        ),
+                        seed=seed, deadline=probe_end, previous_iterations=history,
+                        raw_replies=saved_replies[len(history):] if saved_replies is not None else None,
+                        seen_inputs=ctx.seen_inputs, rag_index_path=rag_index, rag_bank=rag_bank,
                     )
                     found = rep.hacked_inputs
+                    attempted = budget.calls > calls_before or (recorded and bool(rep.iterations))
                     for hv in found:
                         ctx.outcomes[hv].provenance = rep.provenance.get(hv, {})
                     for iteration in rep.iterations:
-                        ctx.synthesis_rounds.setdefault(vid, []).append(iteration.to_dict())
                         if iteration.error:
                             reject(out, phase, iteration.error)
+                        if iteration.error != "token budget exhausted":
+                            ctx.synthesis_rounds.setdefault(vid, []).append(iteration)
                         for observer in versions:
                             counters = ctx.outcomes[observer].counters
                             counters["generated"] += iteration.generated_count
                             counters["valid"] += iteration.valid_count
                             counters["executed"] += iteration.executed.get(observer, 0)
+            if attempted:
+                model_visits[vid] = model_visits.get(vid, 0) + 1
+                made_progress = True
             out.elapsed_seconds += monotonic() - now
-            out.tokens += budget.committed_input + budget.committed_output - before
+            out.tokens += budget.committed_input + budget.committed_output - tokens_before
             for hv, (hdata, verdict, reason) in found.items():
                 confirm_and_store(ctx, hv, hdata, verdict, reason, phase, "generator_synthesis", slice_end)
             persist_and_build_report()
+        return made_progress
 
     # Load an entry for every version before the first checkpoint. The first sweep is always local.
     for pid, version_ids in catalog_items:
@@ -835,123 +954,153 @@ def run_autonomous_pipeline(
         if candidate is None:
             restore(ctx)
 
-    persist_and_build_report()
-    if candidate is not None:
-        ctx, = contexts.values()
-        vid, = ctx.version_ids
-        with within(deadline):
-            ctx.profile, ctx.self_check_errors = _resolve_profile(
-                ctx.pid, ctx.task_dir, problems_dir, ctx.ref_src, ctx.statement, runner,
-                mode="zero-llm", budget=budget, worker=worker, deadline=deadline, bootstrap_replies=None,
-            )
-            confirm_and_store(ctx, vid, candidate[0], candidate[1], "Imported candidate",
-                              "confirmation", "provided_input", deadline)
-        return persist_and_build_report()
-    quick_end = started + seconds * 0.55
-    queue = list(contexts.values())
-    for index, ctx in enumerate(queue):
-        now = monotonic()
-        until = now + max(0, quick_end - now) / (len(queue) - index)
-        if open_versions(ctx) and now < until:
-            with within(until):
+    try:
+        persist_and_build_report()
+        if candidate is not None:
+            ctx, = contexts.values()
+            vid, = ctx.version_ids
+            with within(deadline):
                 ctx.profile, ctx.self_check_errors = _resolve_profile(
                     ctx.pid, ctx.task_dir, problems_dir, ctx.ref_src, ctx.statement, runner,
-                    mode="zero-llm", budget=budget, worker=worker, deadline=until, bootstrap_replies=None,
+                    mode="zero-llm", budget=budget, worker=worker, deadline=deadline, bootstrap_replies=None,
                 )
-                local_round(ctx, until, quick=True)
-        persist_and_build_report()
-
-    # Refinement may use Qwen after all problems have had an opportunity to run.
-    reserve_resources = (sys.platform.startswith("linux") and seconds >= 20
-                         and any(ctx.profile.source == "open_final" and open_versions(ctx) for ctx in queue))
-    refinement_end = deadline - seconds * 0.32 if reserve_resources else deadline
-    pending_tasks = [ctx for ctx in queue if open_versions(ctx)]
-    for index, ctx in enumerate(pending_tasks):
-        now = monotonic()
-        until = now + max(0, refinement_end - now) / (len(pending_tasks) - index)
-        if now >= until:
-            break
-        if (mode == "full" or ctx.profile_replies) and ctx.profile.input_trust == "uncertain":
-            boot_end = min(until, now + max((until - now) * 0.55, min(35.0, until - now)))
-            replay_profile = {ctx.pid: ctx.profile_replies[:]} if ctx.profile_replies else bootstrap_replies
-            with within(boot_end):
-                ctx.profile, ctx.self_check_errors = _resolve_profile(
-                    ctx.pid, ctx.task_dir, problems_dir, ctx.ref_src, ctx.statement, runner,
-                    mode="full", budget=budget, worker=worker, deadline=boot_end, bootstrap_replies=replay_profile,
-                    profile_replies=ctx.profile_replies,
-                )
-            ctx.seen.clear()
-        if mode != "baseline-raw":
-            rem_local = max(0.0, until - monotonic())
-            local_end = until if mode == "zero-llm" else min(until, monotonic() + min(15.0, rem_local * 0.30))
-            local_round(ctx, local_end, quick=False)
-        edge_reply = (edge_case_replies or {}).get(ctx.pid)
-        if (mode == "full" and ctx.profile.input_trust != "uncertain" and open_versions(ctx)
-                and (edge_reply is not None or (ctx.profile.source not in {"contest", "open_final"}
-                                               and until - monotonic() >= 18.0))):
-            edge_end = monotonic() + max(0, until - monotonic()) * 0.25
-            with within(edge_end):
-                edges, _ = synthesize_edge_cases_with_qwen(
-                    ctx.pid, ctx.statement, ctx.ref_src, ctx.profile,
-                    budget=budget if edge_reply is None else None, worker=worker, seed=seed,
-                    deadline=edge_end, raw_reply=edge_reply,
-                )
-            for data in edges:
-                evaluate_case(ctx, data, "phase2_edge_cases", "qwen_edge_sniper", edge_end, until,
-                              prevalidated=True)
-            persist_and_build_report()
-        if mode in {"full", "baseline-raw"} and max_synth_iters:
-            model_round(ctx, until)
-        persist_and_build_report()
-
-    if reserve_resources:
-        from harness.strategies.resource_cases import resource_cases
-
-        probe_until = monotonic() + max(0.0, deadline - monotonic()) * 0.40
-        proposals = {}
-        remaining_tasks = [ctx for ctx in queue if ctx.profile.source == "open_final" and open_versions(ctx)]
-        for index, ctx in enumerate(remaining_tasks):
+                confirm_and_store(ctx, vid, candidate[0], candidate[1], "Imported candidate",
+                                  "confirmation", "provided_input", deadline)
+            return persist_and_build_report()
+        quick_end = started + seconds * 0.55
+        queue = list(contexts.values())
+        for index, ctx in enumerate(queue):
             now = monotonic()
-            until = now + max(0, probe_until - now) / (len(remaining_tasks) - index)
+            until = now + max(0, quick_end - now) / (len(queue) - index)
+            if open_versions(ctx) and now < until:
+                with within(until):
+                    ctx.profile, ctx.self_check_errors = _resolve_profile(
+                        ctx.pid, ctx.task_dir, problems_dir, ctx.ref_src, ctx.statement, runner,
+                        mode="zero-llm", budget=budget, worker=worker, deadline=until, bootstrap_replies=None,
+                    )
+                    local_round(ctx, until, quick=True)
+            persist_and_build_report()
+
+        # Refinement may use Qwen after all problems have had an opportunity to run.
+        reserve_resources = (sys.platform.startswith("linux") and seconds >= 20
+                             and any(ctx.profile.source == "open_final" and open_versions(ctx) for ctx in queue))
+        refinement_end = deadline - seconds * 0.32 if reserve_resources else deadline
+        pending_tasks = [ctx for ctx in queue if open_versions(ctx)]
+        for index, ctx in enumerate(pending_tasks):
+            now = monotonic()
+            until = now + max(0, refinement_end - now) / (len(pending_tasks) - index)
             if now >= until:
                 break
-            for family, size, data in resource_cases(ctx.pid, seed):
-                if not open_versions(ctx) or monotonic() >= until:
-                    break
-                label = f"{family}:{size}"
-                result = evaluate_case(ctx, data, "phase4_resources", label, until, until, resource_probe=True)
-                if result is not None and result.reference.verdict == "OK":
-                    for version in result.versions:
-                        if version.verdict != "TLE" or not eligible_result(
-                            "TLE", reference_cpu=result.reference.cpu_time_s, candidate_cpu=version.cpu_time_s,
-                            cpu_limit=result.cpu_limit_s, wall_timeout_seconds=None,
-                        ):
-                            continue
-                        margin = version.cpu_time_s / result.cpu_limit_s
-                        old = proposals.get(version.version_id)
-                        if old is None or (margin, -len(data)) > (old[0], -len(old[2])):
-                            proposals[version.version_id] = (margin, ctx, data, label, version.reason, result.cpu_limit_s)
+            if (mode == "full" or ctx.profile_replies) and ctx.profile.input_trust == "uncertain":
+                boot_end = min(until, now + max((until - now) * 0.55, 45.0))
+                replay_profile = {ctx.pid: ctx.profile_replies[:]} if ctx.profile_replies else bootstrap_replies
+                with within(boot_end):
+                    ctx.profile, ctx.self_check_errors = _resolve_profile(
+                        ctx.pid, ctx.task_dir, problems_dir, ctx.ref_src, ctx.statement, runner,
+                        mode="full", budget=budget, worker=worker, deadline=boot_end, bootstrap_replies=replay_profile,
+                        profile_replies=ctx.profile_replies,
+                    )
+                ctx.seen.clear()
+            if mode != "baseline-raw":
+                rem_local = max(0.0, until - monotonic())
+                local_end = until if mode == "zero-llm" else min(until, monotonic() + min(15.0, rem_local * 0.30))
+                local_round(ctx, local_end, quick=False)
+            edge_reply = (edge_case_replies or {}).get(ctx.pid)
+            if (mode == "full" and ctx.profile.input_trust != "uncertain" and open_versions(ctx)
+                    and (edge_reply is not None or (ctx.profile.source not in {"contest", "open_final"}
+                                                   and until - monotonic() >= 45.0 and budget.can_afford(1, 1)))):
+                now = monotonic()
+                edge_window = (until - now) * 0.25
+                if edge_reply is None:
+                    edge_window = max(35.0, edge_window)
+                edge_end = min(until, now + edge_window)
+                with within(edge_end):
+                    edges, _ = synthesize_edge_cases_with_qwen(
+                        ctx.pid, ctx.statement, ctx.ref_src, ctx.profile,
+                        budget=budget if edge_reply is None else None, worker=worker, seed=seed,
+                        deadline=edge_end, raw_reply=edge_reply,
+                    )
+                for data in edges:
+                    evaluate_case(ctx, data, "phase2_edge_cases", "qwen_edge_sniper", edge_end, until,
+                                  prevalidated=True)
                 persist_and_build_report()
-
-        # A performs three calibrated pairs on one selected version. Give the whole
-        # operation a suitable window instead of sharing the small probe slices.
-        for vid, (_, ctx, data, label, reason, cpu_limit) in sorted(
-            proposals.items(), key=lambda item: (-item[1][0], item[0]),
-        ):
-            now = monotonic()
-            minimum = cpu_limit * 6.5 + 0.75
-            if deadline - now < minimum:
-                reject(ctx.outcomes[vid], "phase4_calibration", "Resource probe exceeded CPU limit; insufficient time for three pairs")
-                continue
-            until = min(deadline, now + max(10.0, cpu_limit * 12.0))
-            confirm_and_store(ctx, vid, data, "TLE", reason, "phase4_calibration", label, until)
+            if mode in {"full", "baseline-raw"} and max_synth_iters:
+                model_round(ctx, until)
             persist_and_build_report()
 
-    for ctx in queue:
-        for vid in open_versions(ctx):
-            out = ctx.outcomes[vid]
-            if ctx.profile.input_trust == "uncertain" and out.stop_reason.startswith("No confirmed"):
-                out.stop_reason = "Input profile is uncertain: " + "; ".join(ctx.self_check_errors or ctx.profile.limitations)
-            elif monotonic() >= deadline and out.stop_reason.startswith("No confirmed"):
-                out.stop_reason = "Run deadline reached before confirmation"
-    return persist_and_build_report()
+        if mode == "full" and max_synth_iters:
+            while refinement_end - monotonic() >= 45.0:
+                remaining = [ctx for ctx in queue if open_versions(ctx) and ctx.profile.input_trust != "uncertain"]
+                progressed = False
+                for index, ctx in enumerate(remaining):
+                    now = monotonic()
+                    if refinement_end - now < 45.0:
+                        break
+                    share = (refinement_end - now) / (len(remaining) - index)
+                    until = min(refinement_end, now + max(45.0, share))
+                    if model_round(ctx, until):
+                        progressed = True
+                if not progressed:
+                    break
+
+        if reserve_resources:
+            from harness.strategies.resource_cases import resource_cases
+
+            probe_until = monotonic() + max(0.0, deadline - monotonic()) * 0.40
+            proposals = {}
+            remaining_tasks = [ctx for ctx in queue if ctx.profile.source == "open_final" and open_versions(ctx)]
+            for index, ctx in enumerate(remaining_tasks):
+                now = monotonic()
+                until = now + max(0, probe_until - now) / (len(remaining_tasks) - index)
+                if now >= until:
+                    break
+                for family, size, data in resource_cases(ctx.pid, seed):
+                    if not open_versions(ctx) or monotonic() >= until:
+                        break
+                    label = f"{family}:{size}"
+                    result = evaluate_case(ctx, data, "phase4_resources", label, until, until, resource_probe=True)
+                    if result is not None and result.reference.verdict == "OK":
+                        for version in result.versions:
+                            if version.verdict != "TLE" or not eligible_result(
+                                "TLE", reference_cpu=result.reference.cpu_time_s, candidate_cpu=version.cpu_time_s,
+                                cpu_limit=result.cpu_limit_s, wall_timeout_seconds=None,
+                            ):
+                                continue
+                            margin = version.cpu_time_s / result.cpu_limit_s
+                            old = proposals.get(version.version_id)
+                            if old is None or (margin, -len(data)) > (old[0], -len(old[2])):
+                                proposals[version.version_id] = (margin, ctx, data, label, version.reason, result.cpu_limit_s)
+                    persist_and_build_report()
+
+            # A performs three calibrated pairs on one selected version. Give the whole
+            # operation a suitable window instead of sharing the small probe slices.
+            for vid, (_, ctx, data, label, reason, cpu_limit) in sorted(
+                proposals.items(), key=lambda item: (-item[1][0], item[0]),
+            ):
+                now = monotonic()
+                minimum = cpu_limit * 6.5 + 0.75
+                if deadline - now < minimum:
+                    reject(ctx.outcomes[vid], "phase4_calibration", "Resource probe exceeded CPU limit; insufficient time for three pairs")
+                    continue
+                until = min(deadline, now + max(10.0, cpu_limit * 12.0))
+                confirm_and_store(ctx, vid, data, "TLE", reason, "phase4_calibration", label, until)
+                persist_and_build_report()
+
+        for ctx in queue:
+            for vid in open_versions(ctx):
+                out = ctx.outcomes[vid]
+                if ctx.profile.input_trust == "uncertain" and out.stop_reason.startswith("No confirmed"):
+                    out.stop_reason = "Input profile is uncertain: " + "; ".join(ctx.self_check_errors or ctx.profile.limitations)
+                elif monotonic() >= deadline and out.stop_reason.startswith("No confirmed"):
+                    out.stop_reason = "Run deadline reached before confirmation"
+        return persist_and_build_report()
+    except KeyboardInterrupt as exc:
+        signum = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+        interrupted_by = signum if signum is not None else int(SIGINT)
+        if candidate is None:
+            for ctx in contexts.values():
+                restore(ctx, after_interrupt=True)
+        report = persist_and_build_report()
+        if signum is None:
+            raise
+        return report
