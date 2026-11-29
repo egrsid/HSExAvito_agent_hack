@@ -66,7 +66,8 @@ class TestV4Generalization(unittest.TestCase):
 
     def test_bootstrap_keeps_validator_when_unchecked_or_witness_fails(self) -> None:
         stmt = (
-            "## Формат вывода\nВыведите YES и любой набор номеров.\n"
+            "## Формат вывода\nВыведите YES. Во второй строке выведите минимальное число элементов. "
+            "Затем выведите любой подходящий набор номеров.\n"
             "**Ввод**\n```\n1\n10\n```\n**Вывод**\n```\nYES\n1\n1\n```\n"
         )
         reply = {

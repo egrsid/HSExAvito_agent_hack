@@ -10,7 +10,7 @@ from itertools import chain
 from time import monotonic
 
 from harness.input_gate import validate_candidate
-from harness.runner.runner import BatchEvaluation
+from harness.runner.runner import BatchEvaluation, ProblemRunner
 from harness.task_profile import TaskProfile
 
 Evaluator = Callable[[bytes, str, float | None], BatchEvaluation]
@@ -58,7 +58,8 @@ def confirm_counterexample(
     """
     if verdict not in {"WA", "RE", "TLE"}:
         return Confirmation(None, f"Unsupported confirmation verdict {verdict}")
-    issue = profile.confirmation_issue(verdict)
+    # A witness checker may be incomplete. The repeat must then supply objective evidence.
+    issue = profile.confirmation_issue(verdict, objective_mismatch=True)
     if issue is not None:
         return Confirmation(None, issue)
 
@@ -78,9 +79,11 @@ def confirm_counterexample(
                 return "Confirmation deadline exceeded"
             result = evaluate(candidate, version_id, deadline)
         except (OSError, RuntimeError, ValueError) as exc:
-            return f"Confirmation could not reach a verdict: {exc}"
+            return f"Confirmation could not reach a verdict: {exc or type(exc).__name__}"
         if expired():
             return "Confirmation deadline exceeded"
+        if result.problem_id != profile.problem_id or result.input_bytes != len(candidate):
+            return "Evaluation does not match the problem profile or input"
         if result.reference.verdict != "OK":
             return f"Reference {result.reference.verdict}: {result.reference.reason}"
         observed = next((version for version in result.versions if version.version_id == version_id), None)
@@ -88,13 +91,16 @@ def confirm_counterexample(
             return f"Version {version_id} was not evaluated"
         if observed.verdict != verdict or not observed.is_hack:
             return f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}"
-        return None
+        return profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
 
     failure = verify(data)
     if failure is not None:
         return Confirmation(None, failure, attempts)
     if verdict == "TLE":
         return Confirmation(data, "Reproduced calibrated TLE", attempts)
+    failure = verify(data)
+    if failure is not None:
+        return Confirmation(None, failure, attempts)
 
     best = data
     seen = {sha256(data).digest()}
@@ -120,3 +126,25 @@ def confirm_counterexample(
             break
 
     return Confirmation(best, f"Reproduced {verdict}; shortened from {len(data)} to {len(best)} bytes", attempts)
+
+
+def confirm_with_runner(
+    runner: ProblemRunner,
+    profile: TaskProfile,
+    data: bytes,
+    version_id: str,
+    verdict: str,
+    *,
+    deadline: float | None = None,
+    max_trials: int = 24,
+) -> Confirmation:
+    """Replay using the given profile and the runner's usual resource calibration."""
+    def evaluate(candidate: bytes, version: str, current_deadline: float | None) -> BatchEvaluation:
+        return runner.evaluate_input(
+            profile.problem_id, candidate, input_name=f"confirm:{version}", versions=[version],
+            checker=profile.checker, validate=profile.validate, deadline=current_deadline,
+        )
+
+    return confirm_counterexample(
+        profile, data, version_id, verdict, evaluate, deadline=deadline, max_trials=max_trials,
+    )
