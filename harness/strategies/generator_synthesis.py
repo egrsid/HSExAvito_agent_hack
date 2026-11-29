@@ -6,13 +6,14 @@ from dataclasses import dataclass, field
 from difflib import unified_diff
 import json
 import re
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.isolated_worker import GeneratedProgram, IsolatedWorker, checked_call
 from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
+from harness.strategies.rag import RagIndex
 from harness.strategies.signals import CpuSlopeReport, SuspectCard, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import TaskProfile
@@ -110,6 +111,7 @@ class SynthesisIteration:
     validation_errors: list[str] = field(default_factory=list)
     target_observations: list[dict[str, Any]] = field(default_factory=list)
     feedback: str = ""
+    retrieval: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +129,7 @@ class SynthesisIteration:
             "validation_errors": self.validation_errors,
             "target_observations": self.target_observations,
             "feedback": self.feedback,
+            **({"retrieval": self.retrieval} if self.retrieval is not None else {}),
         }
 
 
@@ -313,6 +316,8 @@ def run_generator_synthesis(
     deadline: float | None = None,
     raw_replies: list[dict[str, Any]] | None = None,
     previous_iterations: list[SynthesisIteration] | None = None,
+    rag_index: RagIndex | None = None,
+    recipe_families: tuple[str, ...] = (),
 ) -> SynthesisResult:
     """Iteratively synthesize Python test generators via Qwen with CPU slope feedback."""
     iso = worker or IsolatedWorker()
@@ -331,7 +336,7 @@ def run_generator_synthesis(
         if deadline is not None and monotonic() >= deadline:
             break
         history = (*previous, *result.iterations)
-        tried_families = list(dict.fromkeys(r.family for r in history if r.family))
+        tried_families = list(dict.fromkeys((*recipe_families, *(r.family for r in history if r.family))))
         user_payload: dict[str, Any] = {
             "problem_id": problem_id,
             "target_version": target_version,
@@ -339,8 +344,23 @@ def run_generator_synthesis(
             **source_context,
             "suspect_card": card.to_prompt_lines(),
             "tried_families": tried_families,
-            "previous_attempts": [round_.to_dict() for round_ in history[-3:]],
+            "previous_attempts": [
+                {key: value for key, value in round_.to_dict().items() if key != "retrieval"}
+                for round_ in history[-3:]
+            ],
         }
+
+        retrieval = None
+        if rag_index is not None:
+            lookup_start = perf_counter()
+            matches = rag_index.retrieve(statement, reference_src, profile.schema, card, tried_families)
+            retrieval = {
+                "card_ids": [match.id for match, _ in matches],
+                "matched_signals": {match.id: codes for match, codes in matches},
+                "lookup_seconds": perf_counter() - lookup_start,
+            }
+            if matches:
+                user_payload["rag_cards"] = [match.prompt_entry(codes) for match, codes in matches]
 
         if raw_replies is not None:
             if idx >= len(raw_replies):
@@ -351,9 +371,14 @@ def run_generator_synthesis(
             est_in = estimate_tokens(GENERATOR_SYSTEM_PROMPT) + estimate_tokens(user_payload)
             if budget is not None:
                 reservation = budget.reserve(est_in, 2048)
+                if reservation is None and "rag_cards" in user_payload:
+                    del user_payload["rag_cards"]
+                    retrieval["omitted_for_budget"] = True
+                    baseline_tokens = estimate_tokens(GENERATOR_SYSTEM_PROMPT) + estimate_tokens(user_payload)
+                    reservation = budget.reserve(baseline_tokens, 2048)
                 if reservation is None:
                     result.iterations.append(
-                        SynthesisIteration(round_no, "", "", 0, 0, error="token budget exhausted")
+                        SynthesisIteration(round_no, "", "", 0, 0, error="token budget exhausted", retrieval=retrieval)
                     )
                     break
             else:
@@ -368,7 +393,7 @@ def run_generator_synthesis(
             except Exception as exc:  # noqa: BLE001
                 if reservation is not None:
                     budget.reconcile(reservation, None)
-                result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"API error: {exc}"))
+                result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"API error: {exc}", retrieval=retrieval))
                 continue
 
         try:
@@ -376,7 +401,7 @@ def run_generator_synthesis(
         except Exception as exc:  # noqa: BLE001
             if raw_replies is None and budget is not None and reservation is not None:
                 budget.reconcile(reservation, None)
-            result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"JSON parse error: {exc}"))
+            result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"JSON parse error: {exc}", retrieval=retrieval))
             continue
 
         if budget is not None and reservation is not None:
@@ -395,7 +420,7 @@ def run_generator_synthesis(
         except Exception as exc:  # noqa: BLE001
             result.iterations.append(
                 SynthesisIteration(round_no, hypothesis, expected_verdict, 0, 0,
-                                   error=str(exc), family=family, seed=round_seed)
+                                   error=str(exc), family=family, seed=round_seed, retrieval=retrieval)
             )
             continue
 
@@ -467,7 +492,7 @@ def run_generator_synthesis(
             round_no, hypothesis, expected_verdict, len(raw_cases), len(valid_inputs),
             hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
             checked_count=checked_count, validation_errors=validation_errors,
-            target_observations=observations[:4], feedback=feedback,
+            target_observations=observations[:4], feedback=feedback, retrieval=retrieval,
         ))
 
     result.usage = QwenUsage(tot_in, tot_out, tot_in + tot_out)

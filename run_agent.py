@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from harness.report import run_autonomous_pipeline
+from harness.strategies.rag import RagIndex
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,15 +23,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=27)
     parser.add_argument("--max-fuzzer-cases", type=int, default=260)
     parser.add_argument("--max-synth-iters", type=int, default=3)
+    parser.add_argument("--rag-mode", choices=("off", "cards", "recipes"), default="off")
+    parser.add_argument("--rag-bank", type=Path, help="Versioned JSON bank from harness.rag_bank")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.seconds <= 0:
         raise SystemExit("--seconds must be positive")
     if args.token_budget < 0:
         raise SystemExit("--token-budget must be non-negative")
+
+    rag_index = None
+    if args.rag_mode != "off":
+        if args.rag_bank is None or args.mode != "full":
+            parser.error("--rag-mode requires --rag-bank and --mode full")
+        try:
+            rag_index = RagIndex.load(args.rag_bank)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            parser.error(f"cannot load RAG bank: {exc}")
 
     report = run_autonomous_pipeline(
         args.problems,
@@ -41,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         max_fuzzer_cases=args.max_fuzzer_cases,
         max_synth_iters=args.max_synth_iters,
+        rag_mode=args.rag_mode,
+        rag_index=rag_index,
     )
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     return 0 if report["summary"]["hacked_total"] > 0 else 1

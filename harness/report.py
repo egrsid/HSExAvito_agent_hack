@@ -6,11 +6,12 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any, Literal
 
 from countertests import save_candidate
 from harness.catalog import discover_catalog
+from harness.confirmation import confirm_with_runner
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.generated_profile import bootstrap_profile_with_qwen
@@ -22,6 +23,7 @@ from harness.strategies.generator_synthesis import (
 from harness.strategies.isolated_worker import IsolatedWorker
 from harness.strategies.mutations import apply_mutations
 from harness.strategies.qwen_client import QWEN_MODEL, call_qwen, extract_json_content
+from harness.strategies.rag import RagIndex, RagMode, recipe_inputs
 from harness.strategies.signals import SuspectCard, analyze_variant, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.strategies.universal_fuzzer import generate_universal_cases
@@ -52,6 +54,7 @@ class VersionOutcome:
     max_cpu_ratio: float = 0.0
     max_cand_cpu: float = 0.0
     _best_data: bytes | None = field(default=None, repr=False)
+    _candidate_at: float | None = field(default=None, repr=False)
 
     def maybe_record_hack(
         self,
@@ -69,6 +72,7 @@ class VersionOutcome:
             if self.verdict == verdict and len(data) >= len(self._best_data):
                 return False
         self._best_data = data
+        self._candidate_at = monotonic()
         self.status = "hacked"
         self.verdict = verdict
         self.phase = phase
@@ -109,6 +113,8 @@ class _TaskContext:
     cpu_samples: dict[str, list[tuple[int, float, float]]]
     observations: list[dict[str, Any]]
     task_status: str = "completed"
+    recipe_families: dict[str, list[str]] = field(default_factory=dict)
+    recipe_trace: list[dict[str, Any]] = field(default_factory=list)
     synth_iters_done: dict[str, int] = field(default_factory=dict)
     synthesis_history: dict[str, list[SynthesisIteration]] = field(default_factory=dict)
 
@@ -284,8 +290,16 @@ def run_autonomous_pipeline(
     synth_replies: dict[str, list[dict[str, Any]]] | None = None,
     raw_replies: dict[str, dict[str, Any]] | None = None,
     edge_case_replies: dict[str, dict[str, Any]] | None = None,
+    rag_mode: RagMode = "off",
+    rag_index: RagIndex | None = None,
+    verify_candidates: bool = False,
 ) -> dict[str, Any]:
     """Run Phases 0-4 with two-pass fair scheduling and atomic reporting on any task directory."""
+    if rag_mode not in {"off", "cards", "recipes"}:
+        raise ValueError(f"Unknown RAG mode: {rag_mode}")
+    if rag_mode != "off" and (rag_index is None or mode != "full"):
+        raise ValueError("RAG requires the full pipeline and a card bank")
+    active_rag = rag_index if rag_mode != "off" else None
     started = monotonic()
     deadline = started + seconds
     problems_path = Path(problems_path)
@@ -339,7 +353,7 @@ def run_autonomous_pipeline(
             elif v.verdict == "OK" and out.status == "open":
                 out.status = "matched"
 
-    def persist_and_build_report() -> dict[str, Any]:
+    def persist_and_build_report(*, benchmark: dict[str, Any] | None = None) -> dict[str, Any]:
         task_reports: dict[str, Any] = {}
         phase_counts: dict[str, int] = {}
         verdict_counts: dict[str, int] = {}
@@ -387,6 +401,7 @@ def run_autonomous_pipeline(
                     for version, rounds in ctx.synthesis_history.items()
                 },
                 "versions": {vid: out.to_dict() for vid, out in ctx.outcomes.items()},
+                **({"rag_recipes": ctx.recipe_trace} if rag_mode == "recipes" else {}),
             }
 
         total_versions = sum(len(v) for v in catalog.values())
@@ -417,6 +432,10 @@ def run_autonomous_pipeline(
             "token_budget": budget.to_dict(),
             "tasks": task_reports,
         }
+        if active_rag is not None:
+            report["metadata"]["rag"] = {"mode": rag_mode, "bank_version": active_rag.version}
+        if benchmark is not None:
+            report["benchmark"] = benchmark
         _atomic_write_json(work_dir / "report.json", report)
         return report
 
@@ -556,6 +575,62 @@ def run_autonomous_pipeline(
                     )
                     apply_evaluation(ctx, ev, cand_bytes, phase="phase2_fuzzer", strategy="universal_fuzzer")
 
+            if (
+                rag_mode == "recipes" and active_rag is not None and has_validator
+                and not profile.unchecked_constraints and monotonic() < task_deadline
+            ):
+                # Keep the local probes small and leave most of the task budget to the pipeline.
+                recipe_deadline = min(task_deadline, monotonic() + (task_deadline - monotonic()) * 0.20)
+                seen_recipes: set[bytes] = set()
+                for vid in version_ids:
+                    if monotonic() >= recipe_deadline:
+                        break
+                    if ctx.outcomes[vid].status == "hacked":
+                        continue
+                    lookup_started = perf_counter()
+                    matches = active_rag.retrieve(
+                        statement, ref_src, profile.schema, cards[vid], [], recipes_only=True,
+                    )
+                    lookup_seconds = perf_counter() - lookup_started
+                    if not matches:
+                        ctx.recipe_trace.append({
+                            "version_id": vid, "card_ids": [], "matched_signals": [],
+                            "lookup_seconds": lookup_seconds, "valid": 0, "checked": 0, "candidates": [],
+                        })
+                    for match, signals in matches:
+                        trace: dict[str, Any] = {
+                            "version_id": vid, "card_ids": [match.id], "matched_signals": signals,
+                            "lookup_seconds": lookup_seconds, "valid": 0, "checked": 0, "candidates": [],
+                        }
+                        ctx.recipe_trace.append(trace)
+                        lookup_seconds = 0.0
+                        for data in recipe_inputs(match.recipe, profile.schema):
+                            open_v = [version for version, out in ctx.outcomes.items() if out.status != "hacked"]
+                            if vid not in open_v or monotonic() >= recipe_deadline:
+                                break
+                            if data in seen_recipes:
+                                continue
+                            seen_recipes.add(data)
+                            try:
+                                validate_candidate(data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
+                            except (InputBudgetExceeded, ValueError):
+                                continue
+                            if monotonic() >= recipe_deadline:
+                                break
+                            trace["valid"] += 1
+                            ev = runner.evaluate_input(
+                                pid, data, input_name=f"rag:{match.id}", versions=open_v,
+                                checker=profile.checker, validate=None, deadline=recipe_deadline,
+                            )
+                            trace["checked"] += 1
+                            apply_evaluation(ctx, ev, data, phase="phase2_rag_recipe", strategy=match.id)
+                            trace["candidates"].extend(
+                                version for version in open_v
+                                if ctx.outcomes[version].status == "hacked"
+                            )
+                        if trace["checked"]:
+                            ctx.recipe_families.setdefault(vid, []).append(match.family)
+
             # Phase 2A+: Qwen Edge-Case Sniper (only when task still has >= 18s left and open versions)
             if (
                 has_validator
@@ -645,6 +720,8 @@ def run_autonomous_pipeline(
                         seed=seed,
                         deadline=version_deadline,
                         raw_replies=(synth_replies or {}).get(vid),
+                        rag_index=active_rag,
+                        recipe_families=tuple(ctx.recipe_families.get(vid, ())),
                     )
                     ctx.synthesis_history[vid] = rep.iterations
                     ctx.synth_iters_done[vid] = len(rep.iterations)
@@ -706,6 +783,8 @@ def run_autonomous_pipeline(
                     deadline=version_deadline,
                     raw_replies=saved_replies[done_so_far:] if saved_replies is not None else None,
                     previous_iterations=ctx.synthesis_history.get(vid),
+                    rag_index=active_rag,
+                    recipe_families=tuple(ctx.recipe_families.get(vid, ())),
                 )
                 ctx.synthesis_history.setdefault(vid, []).extend(rep.iterations)
                 ctx.synth_iters_done[vid] = done_so_far + len(rep.iterations)
@@ -719,4 +798,25 @@ def run_autonomous_pipeline(
                     )
             persist_and_build_report()
 
-    return persist_and_build_report()
+    if not verify_candidates:
+        return persist_and_build_report()
+
+    elapsed = monotonic() - started
+    repeats = {}
+    for pid, ctx in contexts.items():
+        for vid, out in ctx.outcomes.items():
+            if out._best_data is None:
+                continue
+            repeated = confirm_with_runner(
+                runner, ctx.profile, out._best_data, vid, out.verdict,
+                deadline=monotonic() + 10, max_trials=0,
+            )
+            repeats[f"{pid}/{vid}"] = {
+                "confirmed": repeated.data is not None,
+                "reason": repeated.reason,
+                "candidate_seconds": out._candidate_at - started,
+                "attempts": repeated.attempts,
+            }
+    return persist_and_build_report(benchmark={
+        "search_seconds": elapsed, "limit_seconds": seconds, "repeats": repeats,
+    })
