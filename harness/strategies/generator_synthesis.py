@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from difflib import unified_diff
 import json
+from pathlib import Path
 import re
 from time import monotonic
 from typing import Any
@@ -13,6 +14,8 @@ from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.isolated_worker import GeneratedProgram, IsolatedWorker, checked_call
 from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_content
+from harness.strategies.rag_bank import RagBank, statement_fingerprint
+from harness.strategies.rag_retriever import format_retrieved_cards, retrieve_cards
 from harness.strategies.signals import CpuSlopeReport, SuspectCard, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import TaskProfile
@@ -110,6 +113,7 @@ class SynthesisIteration:
     validation_errors: list[str] = field(default_factory=list)
     target_observations: list[dict[str, Any]] = field(default_factory=list)
     feedback: str = ""
+    rag_card_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +131,7 @@ class SynthesisIteration:
             "validation_errors": self.validation_errors,
             "target_observations": self.target_observations,
             "feedback": self.feedback,
+            "rag_card_ids": self.rag_card_ids,
         }
 
 
@@ -313,6 +318,11 @@ def run_generator_synthesis(
     deadline: float | None = None,
     raw_replies: list[dict[str, Any]] | None = None,
     previous_iterations: list[SynthesisIteration] | None = None,
+    rag_index_path: Path | str | None = None,
+    rag_bank: RagBank | None = None,
+    rag_max_cards: int = 2,
+    rag_max_tokens: int = 300,
+    rag_min_score: float = 0.50,
 ) -> SynthesisResult:
     """Iteratively synthesize Python test generators via Qwen with CPU slope feedback."""
     iso = worker or IsolatedWorker()
@@ -320,6 +330,10 @@ def run_generator_synthesis(
     result = SynthesisResult(problem_id=problem_id, target_version=target_version)
     previous = previous_iterations or []
     source_context = _bounded_source_diff(reference_src, variant_src)
+    loaded_bank = rag_bank
+    if loaded_bank is None and rag_index_path is not None:
+        loaded_bank = RagBank.load(Path(rag_index_path))
+    stmt_hash = statement_fingerprint(statement) if loaded_bank is not None else ""
     tot_in = 0
     tot_out = 0
 
@@ -341,6 +355,27 @@ def run_generator_synthesis(
             "tried_families": tried_families,
             "previous_attempts": [round_.to_dict() for round_ in history[-3:]],
         }
+        round_rag_ids: list[str] = []
+        if loaded_bank is not None:
+            retrieved = retrieve_cards(
+                loaded_bank,
+                statement=statement,
+                reference_src=reference_src,
+                variant_src=variant_src,
+                suspect_card=card,
+                schema=profile.schema,
+                exclude_problem_id=problem_id,
+                exclude_statement_sha256=stmt_hash,
+                tried_families=tried_families,
+                max_cards=rag_max_cards,
+                max_tokens=rag_max_tokens,
+                min_score=rag_min_score,
+            )
+            if retrieved:
+                formatted_cards = format_retrieved_cards(retrieved, max_tokens=rag_max_tokens)
+                if formatted_cards:
+                    user_payload["rag_cards"] = formatted_cards
+                    round_rag_ids = [c["id"] for c in formatted_cards]
 
         if raw_replies is not None:
             if idx >= len(raw_replies):
@@ -468,6 +503,7 @@ def run_generator_synthesis(
             hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
             checked_count=checked_count, validation_errors=validation_errors,
             target_observations=observations[:4], feedback=feedback,
+            rag_card_ids=round_rag_ids,
         ))
 
     result.usage = QwenUsage(tot_in, tot_out, tot_in + tot_out)
