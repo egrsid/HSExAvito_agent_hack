@@ -15,6 +15,7 @@ from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner import BatchEvaluation, ProblemRunner
 from harness.strategies.generated_profile import bootstrap_profile_with_qwen
 from harness.strategies.generator_synthesis import (
+    SynthesisIteration,
     run_generator_synthesis,
     synthesize_edge_cases_with_qwen,
 )
@@ -109,6 +110,7 @@ class _TaskContext:
     observations: list[dict[str, Any]]
     task_status: str = "completed"
     synth_iters_done: dict[str, int] = field(default_factory=dict)
+    synthesis_history: dict[str, list[SynthesisIteration]] = field(default_factory=dict)
 
 
 def _git_head(repo_root: Path) -> str:
@@ -380,6 +382,10 @@ def run_autonomous_pipeline(
                 "limitations": list(ctx.profile.limitations),
                 "self_check_errors": ctx.self_check_errors,
                 "observations": ctx.observations[-25:],
+                "synthesis_rounds": {
+                    version: [round_.to_dict() for round_ in rounds]
+                    for version, rounds in ctx.synthesis_history.items()
+                },
                 "versions": {vid: out.to_dict() for vid, out in ctx.outcomes.items()},
             }
 
@@ -492,7 +498,7 @@ def run_autonomous_pipeline(
                     deadline=task_deadline,
                 )
                 apply_evaluation(ctx, ev, s_bytes, phase="phase2_samples", strategy="statement_sample")
-                if profile.input_trust != "uncertain":
+                if profile.source == "contest" and profile.input_trust != "uncertain":
                     for mut in apply_mutations(pid, s_bytes.decode("utf-8", errors="replace")):
                         if monotonic() >= task_deadline:
                             break
@@ -528,6 +534,9 @@ def run_autonomous_pipeline(
                         max_input_bytes=profile.max_input_bytes,
                         max_cases=max_fuzzer_cases,
                         validate_batch_fn=profile.validate_batch,
+                        schema=profile.schema,
+                        seed=seed,
+                        deadline=task_deadline,
                     )
                 ):
                     if monotonic() >= task_deadline:
@@ -637,7 +646,8 @@ def run_autonomous_pipeline(
                         deadline=version_deadline,
                         raw_replies=(synth_replies or {}).get(vid),
                     )
-                    ctx.synth_iters_done[vid] = pass1_iters
+                    ctx.synthesis_history[vid] = rep.iterations
+                    ctx.synth_iters_done[vid] = len(rep.iterations)
                     for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
                         ctx.outcomes[hv].maybe_record_hack(
                             data=hdata,
@@ -678,6 +688,7 @@ def run_autonomous_pipeline(
                 rem_v = max(1, len(pending_vids) - idx_v)
                 version_deadline = now_v + (task_deadline - now_v) / rem_v
                 open_v = [v for v, o in ctx.outcomes.items() if o.status != "hacked"]
+                saved_replies = (synth_replies or {}).get(vid)
                 rep = run_generator_synthesis(
                     ctx.pid,
                     vid,
@@ -691,11 +702,13 @@ def run_autonomous_pipeline(
                     budget=budget if not (synth_replies and vid in synth_replies) else None,
                     worker=worker,
                     max_iterations=left_iters,
-                    seed=seed + 100 + done_so_far,
+                    seed=seed,
                     deadline=version_deadline,
-                    raw_replies=((synth_replies or {}).get(vid) or [])[done_so_far:] or None,
+                    raw_replies=saved_replies[done_so_far:] if saved_replies is not None else None,
+                    previous_iterations=ctx.synthesis_history.get(vid),
                 )
-                ctx.synth_iters_done[vid] = done_so_far + left_iters
+                ctx.synthesis_history.setdefault(vid, []).extend(rep.iterations)
+                ctx.synth_iters_done[vid] = done_so_far + len(rep.iterations)
                 for hv, (hdata, hverdict, hreason) in rep.hacked_inputs.items():
                     ctx.outcomes[hv].maybe_record_hack(
                         data=hdata,

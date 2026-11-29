@@ -8,8 +8,10 @@ from collections.abc import Iterator
 from itertools import product, repeat
 from random import Random
 from string import ascii_lowercase
+from time import monotonic
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
+from harness.input_schema import Field, InputSchema, Repeat
 from harness.strategies.mutations import apply_mutations, tournament_scores
 from harness.strategies.signals import SuspectCard
 
@@ -504,6 +506,82 @@ def _string_single_or_multi_cases(samples: list[bytes], *, is_multi: bool, seed:
             yield f"{s}\n".encode("utf-8")
 
 
+def _schema_cases(schema: InputSchema, constants: tuple[int, ...], *, seed: int, scalar_rows: bool) -> Iterator[bytes]:
+    """Build small records recursively, using declared bounds for counters and their dependents."""
+    rng = Random(seed)
+    probes = tuple(dict.fromkeys(edge + delta for edge in constants[:8] for delta in (-1, 0, 1)))
+    patterns = ("low", "zero", "high", "alternate", "ascending", "descending", *probes, "random")
+
+    def build(fields: tuple[Field | Repeat, ...], parent: dict[str, int], position: int) -> list[list[bytes]]:
+        nonlocal records_left, ordinal
+        if records_left <= 0:
+            raise ValueError("Small record limit")
+        records_left -= 1
+        counts = {item.count for item in fields if isinstance(item, Repeat)}
+        values = parent.copy()
+        rows: list[list[bytes]] = []
+        row: list[bytes] = []
+        for item in fields:
+            if isinstance(item, Repeat):
+                if row:
+                    rows.append(row)
+                    row = []
+                records = []
+                for index in range(values[item.count]):
+                    ordinal += 1
+                    records.extend(build(item.fields, values, index))
+                if len(item.fields) == 1 and isinstance(item.fields[0], Field) and not scalar_rows:
+                    rows.append([token for record in records for token in record])
+                else:
+                    rows.extend(records)
+                continue
+
+            if item.choices:
+                index = (ordinal + shape) % len(item.choices)
+                row.append(item.choices[index])
+                continue
+
+            lower = values[item.lower] if isinstance(item.lower, str) else item.lower
+            upper = values[item.upper] if isinstance(item.upper, str) else item.upper
+            if item.name in counts:
+                lo, hi = max(0, lower or 0), min(8, upper if upper is not None else 8)
+                if lo > hi:
+                    raise ValueError("Counter does not allow small records")
+                value = min(lo + (shape + position) % 4, hi)
+            else:
+                lo = lower if lower is not None else min(-2, upper if upper is not None else -2)
+                hi = upper if upper is not None else max(2, lo)
+                if lo > hi:
+                    raise ValueError("Unsatisfiable dependent bounds")
+                if isinstance(pattern, int):
+                    value = pattern
+                elif pattern == "random":
+                    value = rng.randint(lo, hi)
+                else:
+                    value = {
+                        "low": lo, "zero": 0, "high": hi, "alternate": (lo, hi)[position % 2],
+                        "ascending": lo + ordinal, "descending": hi - ordinal,
+                    }[pattern]
+                value = min(hi, max(lo, value))
+            values[item.name] = value
+            row.append(str(value).encode("ascii"))
+        if row:
+            rows.append(row)
+        return rows
+
+    for pattern_index, pattern in enumerate((*patterns, "random", "random", "random")):
+        for offset in range(4):
+            shape = (offset + (pattern_index if pattern == "random" else 0)) % 4
+            records_left, ordinal = 64, 0
+            try:
+                rows = build(schema.fields, {}, 0)
+                data = b"\n".join(b" ".join(row) for row in rows) + b"\n"
+                schema.validate(data)
+            except ValueError:
+                continue
+            yield data
+
+
 def generate_universal_cases(
     statement_text: str,
     cards: list[SuspectCard],
@@ -512,6 +590,9 @@ def generate_universal_cases(
     max_input_bytes: int,
     max_cases: int = 260,
     validate_batch_fn=None,
+    schema: InputSchema | None = None,
+    seed: int = 27,
+    deadline: float | None = None,
 ) -> Iterator[bytes]:
     """Yield deduplicated, validated 0-token candidates driven by sample shape & static signals."""
     from harness.task_profile import extract_samples
@@ -532,14 +613,19 @@ def generate_universal_cases(
 
     streams: list[Iterator[bytes]] = []
     shapes = {_infer_shape(s) for s in samples}
+    if schema is not None:
+        streams.append(_schema_cases(
+            schema, combined_card.suspect_constants, seed=seed,
+            scalar_rows=bool(shapes & {"int_queries", "string_list", "multi_test_strings"}),
+        ))
     if "single_array" in shapes:
-        streams.append(_single_array_cases())
+        streams.append(_single_array_cases(seed))
     if "multi_test_arrays" in shapes:
-        streams.append(_multi_test_array_cases(samples))
+        streams.append(_multi_test_array_cases(samples, seed))
     if "single_string" in shapes:
-        streams.append(_string_single_or_multi_cases(samples, is_multi=False))
+        streams.append(_string_single_or_multi_cases(samples, is_multi=False, seed=seed))
     if "multi_test_strings" in shapes:
-        streams.append(_string_single_or_multi_cases(samples, is_multi=True))
+        streams.append(_string_single_or_multi_cases(samples, is_multi=True, seed=seed))
     if "small_ints" in shapes:
         streams.append(_small_int_cases(samples, combined_card))
     if "knapsack" in shapes:
@@ -560,45 +646,43 @@ def generate_universal_cases(
         streams.append(_int_queries_cases(combined_card))
     streams.append(_sample_constant_probes(samples, combined_card))
 
-    seen_hashes: set[str] = set()
-    raw_pool: list[bytes] = []
-    cap_raw = max_cases * 3
-    for stream in streams:
-        for data in stream:
-            if len(raw_pool) >= cap_raw:
-                break
-            if len(data) > max_input_bytes or not data.strip():
-                continue
-            digest = hashlib.sha256(data).hexdigest()
-            if digest in seen_hashes:
-                continue
-            seen_hashes.add(digest)
-            raw_pool.append(data)
-        if len(raw_pool) >= cap_raw:
-            break
-
-    emitted = 0
-    if validate_batch_fn is not None:
-        chunk_size = 64
-        for start in range(0, len(raw_pool), chunk_size):
-            if emitted >= max_cases:
-                return
-            chunk = raw_pool[start : start + chunk_size]
-            errs = validate_batch_fn(chunk)
-            for data, err in zip(chunk, errs):
-                if err is None:
-                    emitted += 1
+    def raw_candidates() -> Iterator[bytes]:
+        seen_hashes: set[bytes] = set()
+        for stream in streams:
+            for data in stream:
+                if len(seen_hashes) >= max_cases * 3 or (deadline is not None and monotonic() >= deadline):
+                    return
+                if len(data) > max_input_bytes or not data.strip():
+                    continue
+                digest = hashlib.sha256(data).digest()
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
                     yield data
-                    if emitted >= max_cases:
-                        return
-        return
 
-    for data in raw_pool:
-        if emitted >= max_cases:
+    def valid_candidates() -> Iterator[bytes]:
+        for data in raw_candidates():
+            if validate_batch_fn is not None:
+                yield data
+                continue
+            try:
+                validate_candidate(data, validate=validate_fn, max_input_bytes=max_input_bytes)
+            except (InputBudgetExceeded, ValueError):
+                continue
+            yield data
+
+    if max_cases <= 0:
+        return
+    from itertools import islice
+
+    candidates = valid_candidates()
+    if validate_batch_fn is None:
+        yield from islice(candidates, max_cases)
+        return
+    emitted = 0
+    while chunk := list(islice(candidates, min(16, max_cases - emitted))):
+        if deadline is not None and monotonic() >= deadline:
             return
-        try:
-            validate_candidate(data, validate=validate_fn, max_input_bytes=max_input_bytes)
-        except (InputBudgetExceeded, ValueError):
-            continue
-        emitted += 1
-        yield data
+        for data, err in zip(chunk, validate_batch_fn(chunk)):
+            if err is None:
+                emitted += 1
+                yield data

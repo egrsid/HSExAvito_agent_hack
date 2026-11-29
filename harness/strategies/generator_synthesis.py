@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import unified_diff
 import json
 import re
 from time import monotonic
@@ -23,9 +24,11 @@ GENERATOR_SYSTEM_PROMPT = (
     "A) Крайние/вырожденные входы (минимальный N=0/1/2, пустой/NO/YES ответ, отрицательные, 0, дубликаты, мульти-тест t>=2 с незачищенными глобальными массивами).\n"
     "B) Логический дифф (ослабленное условие, сравнение только с сыном вместо поддерева, выбор первого подходящего ответа вместо минимума/максимума, < вместо <=, переполнение int32, потеря точности float, граничный индекс).\n"
     "C) Асимптотика и стек (какой валидный вход переводит variant_code в O(N^2)/O(N*M)/экспоненту/RecursionError, пока reference_code быстрый: убывающий/возрастающий/равный массив на N_max, бамбук в дереве, плотный граф, максимум запросов).\n"
-    "Затем напиши Python-функцию generate(rng), возвращающую список из 10-25 полных допустимых входов (сначала 8-20 маленьких точечных WA/RE-тестов, в конце 2-4 полномасштабных TLE/RE-теста около верхних границ условия).\n"
-    "Верни ТОЛЬКО краткий JSON + блок ```python:\n"
-    '{"diff_analysis":"2-3 предложения: где именно расходятся reference и variant","hypothesis":"цель атаки","expected_verdict":"WA|RE|TLE"}\n'
+    "Проверь одну конкретную гипотезу на пороге и по обе стороны. Для маленьких тестов верни JSON "
+    "с полными входами в cases. Если нужно масштабируемое семейство, верни краткий JSON и блок Python "
+    "с функцией generate(rng), где размеры меняются вместе с данными. Не повторяй уже проверенные точки.\n"
+    '{"family":"семейство входов","diff_analysis":"где расходятся reference и variant",'
+    '"hypothesis":"проверяемое допущение","expected_verdict":"WA|RE|TLE","cases":["полный вход"]}\n'
     "```python\n"
     "def generate(rng):\n"
     "    return ['...']\n"
@@ -101,6 +104,12 @@ class SynthesisIteration:
     hacked: list[str] = field(default_factory=list)
     cpu_slope: CpuSlopeReport | None = None
     error: str | None = None
+    family: str = ""
+    seed: int | None = None
+    checked_count: int = 0
+    validation_errors: list[str] = field(default_factory=list)
+    target_observations: list[dict[str, Any]] = field(default_factory=list)
+    feedback: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +121,12 @@ class SynthesisIteration:
             "hacked": self.hacked,
             "cpu_slope": self.cpu_slope.to_dict() if self.cpu_slope else None,
             "error": self.error,
+            "family": self.family,
+            "seed": self.seed,
+            "checked_count": self.checked_count,
+            "validation_errors": self.validation_errors,
+            "target_observations": self.target_observations,
+            "feedback": self.feedback,
         }
 
 
@@ -161,14 +176,21 @@ def _validate_case_list(
     profile: TaskProfile,
 ) -> tuple[list[bytes], list[str]]:
     candidates: list[bytes] = []
+    seen = set()
+    validation_errors: list[str] = []
     for raw_case in raw_cases[:40]:
-        text = raw_case.strip() + "\n"
+        text = raw_case if raw_case.endswith("\n") else raw_case + "\n"
         data = text.encode("utf-8")
-        if len(data) <= profile.max_input_bytes:
-            candidates.append(data)
+        if data in seen:
+            continue
+        seen.add(data)
+        if len(data) > profile.max_input_bytes:
+            if len(validation_errors) < 3:
+                validation_errors.append(f"input byte limit exceeded ({len(data)} bytes)")
+            continue
+        candidates.append(data)
 
     valid_inputs: list[bytes] = []
-    validation_errors: list[str] = []
 
     if profile.validate_batch is not None and candidates:
         errs = profile.validate_batch(candidates)
@@ -189,15 +211,18 @@ def _validate_case_list(
                 continue
             valid_inputs.append(data)
 
-    if not valid_inputs and len(raw_cases) >= 2 and all("\n" not in c for c in raw_cases):
-        joined_data = ("\n".join(c.strip() for c in raw_cases if c.strip()) + "\n").encode("utf-8")
-        try:
-            validate_candidate(joined_data, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
-            valid_inputs.append(joined_data)
-        except (InputBudgetExceeded, ValueError):
-            pass
-
     return valid_inputs, validation_errors
+
+
+def _bounded_source_diff(reference: str, variant: str) -> dict[str, str]:
+    if len(reference) + len(variant) <= 12_000:
+        return {"reference_code": reference, "variant_code": variant}
+    delta = "\n".join(unified_diff(reference.splitlines(), variant.splitlines(), n=2, lineterm=""))
+    return {
+        "reference_code": reference[:2600] + "\n...\n" + reference[-1800:],
+        "variant_code": variant[:2600] + "\n...\n" + variant[-1800:],
+        "source_diff": delta[:2600] if len(delta) <= 2600 else delta[:1300] + "\n...\n" + delta[-1300:],
+    }
 
 
 def synthesize_edge_cases_with_qwen(
@@ -287,16 +312,20 @@ def run_generator_synthesis(
     seed: int = 27,
     deadline: float | None = None,
     raw_replies: list[dict[str, Any]] | None = None,
+    previous_iterations: list[SynthesisIteration] | None = None,
 ) -> SynthesisResult:
     """Iteratively synthesize Python test generators via Qwen with CPU slope feedback."""
     iso = worker or IsolatedWorker()
     cpu_limit = runner.get_limits(problem_id).cpu_seconds
     result = SynthesisResult(problem_id=problem_id, target_version=target_version)
-    history_notes: list[dict[str, Any]] = []
+    previous = previous_iterations or []
+    source_context = _bounded_source_diff(reference_src, variant_src)
     tot_in = 0
     tot_out = 0
 
     for idx in range(max_iterations):
+        round_no = len(previous) + idx + 1
+        round_seed = seed + round_no - 1
         if target_version in result.hacked_inputs:
             break
         if deadline is not None and monotonic() >= deadline:
@@ -305,10 +334,9 @@ def run_generator_synthesis(
             "problem_id": problem_id,
             "target_version": target_version,
             "statement": statement,
-            "reference_code": reference_src,
-            "variant_code": variant_src,
+            **source_context,
             "suspect_card": card.to_prompt_lines(),
-            "previous_attempts": history_notes[-3:],
+            "previous_attempts": [round_.to_dict() for round_ in (*previous, *result.iterations)[-3:]],
         }
 
         if raw_replies is not None:
@@ -322,19 +350,22 @@ def run_generator_synthesis(
                 reservation = budget.reserve(est_in, 2048)
                 if reservation is None:
                     result.iterations.append(
-                        SynthesisIteration(idx + 1, "", "", 0, 0, error="token budget exhausted")
+                        SynthesisIteration(round_no, "", "", 0, 0, error="token budget exhausted")
                     )
                     break
             else:
                 reservation = None
             try:
-                api_timeout = 90.0 if deadline is None else max(5.0, min(90.0, deadline - monotonic() - 1.0))
+                api_timeout = 90.0 if deadline is None else min(90.0, deadline - monotonic())
+                if api_timeout <= 0:
+                    if reservation is not None:
+                        budget.reconcile(reservation, None)
+                    break
                 raw = call_qwen(GENERATOR_SYSTEM_PROMPT, user_payload, max_tokens=2048, timeout=api_timeout)
             except Exception as exc:  # noqa: BLE001
                 if reservation is not None:
                     budget.reconcile(reservation, None)
-                result.iterations.append(SynthesisIteration(idx + 1, "", "", 0, 0, error=f"API error: {exc}"))
-                history_notes.append({"iteration": idx + 1, "error": str(exc)})
+                result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"API error: {exc}"))
                 continue
 
         try:
@@ -342,8 +373,7 @@ def run_generator_synthesis(
         except Exception as exc:  # noqa: BLE001
             if raw_replies is None and budget is not None and reservation is not None:
                 budget.reconcile(reservation, None)
-            result.iterations.append(SynthesisIteration(idx + 1, "", "", 0, 0, error=f"JSON parse error: {exc}"))
-            history_notes.append({"iteration": idx + 1, "error": str(exc)})
+            result.iterations.append(SynthesisIteration(round_no, "", "", 0, 0, error=f"JSON parse error: {exc}"))
             continue
 
         if budget is not None and reservation is not None:
@@ -351,22 +381,27 @@ def run_generator_synthesis(
         tot_in += usage.prompt_tokens
         tot_out += usage.completion_tokens
 
-        hypothesis = str(parsed.get("hypothesis") or parsed.get("diff_analysis") or "")
+        hypothesis = str(parsed.get("hypothesis") or parsed.get("diff_analysis") or "")[:500]
+        family = str(parsed.get("family") or hypothesis)[:160]
         expected_verdict = str(parsed.get("expected_verdict") or "WA")
         try:
-            gen_timeout = 5.0 if deadline is None else max(0.5, min(5.0, deadline - monotonic()))
-            raw_cases = _extract_cases(parsed, iso, seed=seed + idx, timeout_s=gen_timeout)
+            gen_timeout = 5.0 if deadline is None else min(5.0, deadline - monotonic())
+            if gen_timeout <= 0:
+                raise ValueError("round deadline exhausted before generation")
+            raw_cases = _extract_cases(parsed, iso, seed=round_seed, timeout_s=gen_timeout)
         except Exception as exc:  # noqa: BLE001
             result.iterations.append(
-                SynthesisIteration(idx + 1, hypothesis, expected_verdict, 0, 0, error=str(exc))
+                SynthesisIteration(round_no, hypothesis, expected_verdict, 0, 0,
+                                   error=str(exc), family=family, seed=round_seed)
             )
-            history_notes.append({"iteration": idx + 1, "hypothesis": hypothesis, "error": str(exc)})
             continue
 
         valid_inputs, validation_errors = _validate_case_list(raw_cases, profile)
 
         slope_samples: list[tuple[int, float, float]] = []
         round_hacked: list[str] = []
+        observations: list[dict[str, Any]] = []
+        checked_count = 0
 
         for data in valid_inputs:
             if deadline is not None and monotonic() >= deadline:
@@ -374,12 +409,21 @@ def run_generator_synthesis(
             ev: BatchEvaluation = runner.evaluate_input(
                 problem_id,
                 data,
-                input_name=f"synth:{target_version}:iter{idx+1}",
+                input_name=f"synth:{target_version}:iter{round_no}",
                 versions=open_versions,
                 checker=profile.checker,
                 validate=None,  # Already validated via batch/candidate gate above
                 deadline=deadline,
             )
+            checked_count += 1
+            target = next((v for v in ev.versions if v.version_id == target_version), None)
+            observation = target if ev.reference.verdict == "OK" else ev.reference
+            if observation is not None:
+                observations.append({
+                    "bytes": len(data), "input_prefix": data[:120].decode("utf-8", errors="replace"),
+                    "version": observation.version_id, "verdict": observation.verdict,
+                    "reason": observation.reason[:200],
+                })
             if ev.reference.verdict != "OK":
                 continue
             for v in ev.versions:
@@ -390,17 +434,6 @@ def run_generator_synthesis(
                     _record_smaller_hack(result.hacked_inputs, v.version_id, data, v.verdict, v.reason)
 
         slope = cpu_growth(slope_samples, cpu_limit=cpu_limit)
-        result.iterations.append(
-            SynthesisIteration(
-                iteration=idx + 1,
-                hypothesis=hypothesis,
-                expected_verdict=expected_verdict,
-                generated_count=len(raw_cases),
-                valid_count=len(valid_inputs),
-                hacked=sorted(set(round_hacked)),
-                cpu_slope=slope,
-            )
-        )
         if not valid_inputs:
             err_hint = "; ".join(validation_errors) if validation_errors else "no non-empty test strings"
             feedback = (
@@ -413,19 +446,20 @@ def run_generator_synthesis(
                 f"(cand={slope.max_cand_cpu:.4f}s vs ref={slope.max_ref_cpu:.4f}s). "
                 "Keep this input family and scale sizes/counts to the statement maximum for TLE!"
             )
+        elif target_version in round_hacked:
+            feedback = "The target gave a candidate counterexample in this family."
         else:
             feedback = (
-                f"Tested {len(valid_inputs)} valid cases, target matched reference "
-                f"(max_cand_cpu={slope.max_cand_cpu:.4f}s). Choose a different suspect signal or tighten construction."
+                f"Executed {checked_count} of {len(valid_inputs)} valid cases. Use the observed verdicts and "
+                "input boundaries to refine or replace the hypothesis."
             )
-        history_notes.append(
-            {
-                "iteration": idx + 1,
-                "hypothesis": hypothesis,
-                "valid_cases": len(valid_inputs),
-                "feedback": feedback,
-            }
-        )
+        observations.sort(key=lambda item: (item["verdict"] == "OK", -item["bytes"]))
+        result.iterations.append(SynthesisIteration(
+            round_no, hypothesis, expected_verdict, len(raw_cases), len(valid_inputs),
+            hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
+            checked_count=checked_count, validation_errors=validation_errors,
+            target_observations=observations[:4], feedback=feedback,
+        ))
 
     result.usage = QwenUsage(tot_in, tot_out, tot_in + tot_out)
     return result
