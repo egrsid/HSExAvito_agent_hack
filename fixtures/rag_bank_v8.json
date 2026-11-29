@@ -1,0 +1,1727 @@
+{
+  "schema_version": 1,
+  "bank_version": "v8-rag-529900764d96",
+  "created_from": [
+    "problems",
+    "problems_dev/14..20",
+    "synthetic_mechanisms"
+  ],
+  "excluded_statement_sha256": [
+    "49d9a501086fda5a58434cbcdf000dd63706af1fba155a0eba836d10417358b2",
+    "5ac39081bc12fc3c40a35b4eb548f675302ce313f7e6140e65b707fd9ae8e771",
+    "78601a05ceebd0b3f4e726495fa87b4c447831d6805db0ec424a9e7eb1985409",
+    "7d9b97f2fe29c6a444e9a7006b1e54f294e68fa9d6783c73ac938b0c7120763f",
+    "85ade94d5fcb9872c113e582de552ab625be59924e664f7725310556a6c3d54e",
+    "8b0c8ca6e10ded6961cfd2687ba9208fd0377e9c89f75c10bdad0027c71247d4",
+    "9e58b5450992eb0a2de8e915be52356172d616a7cfb32dd680dc2594599e4949",
+    "acd20c3f333873fddae98913149528190e039a9bf8f4ebb2bd016bbeb5965010"
+  ],
+  "card_count": 41,
+  "cards": [
+    {
+      "card_id": "card-01c0396efe79",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "MISSING_GLOBAL_RESET"
+      ],
+      "diff_signal": "State retained across test cases changes an otherwise identical result.",
+      "diff_keywords": [
+        "set",
+        "unordered_map",
+        "resize"
+      ],
+      "hypothesis": "State retained across test cases changes an otherwise identical result.",
+      "family": "state-leak-across-tests",
+      "construction": "Emit the same nonempty case twice with t=2. Repeat with an unrelated smaller second case whose IDs overlap the first.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "t=2",
+        "repeat_case"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "a persistent seen set returns different counts for identical cases",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-044f19607cb7",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar"
+      ],
+      "signal_codes": [
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "SUSPECT_CONSTANTS: Variant contains constants absent in reference: (10000,); variant constants: 10000",
+      "diff_keywords": [
+        "map",
+        "int",
+        "op:>",
+        "return",
+        "set",
+        "op:==",
+        "op:>=",
+        "max",
+        "for",
+        "op:!=",
+        "continue",
+        "pop",
+        "list"
+      ],
+      "hypothesis": "Probe C-1, C, C+1 around each suspect threshold",
+      "family": "floor-building-ambiguity",
+      "construction": "Choose one observed flat on floor 2 with one floor below; query the same flat and one just across a possible entrance boundary.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "floors=2",
+        "same_flat"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "1",
+        "version_id": "1-4",
+        "statement_sha256": "a29657f6dacb5d3a33e0d3cdc45bf3ebd2ea1e4c17375d4288c34a0f0afc50cb",
+        "input_sha256": "f689da2d4aa5cb910452bb14b178ca4473a49cf128975d066e9291d2f1bbc719",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-05bb06cb743a",
+      "input_shape": "graph",
+      "structure_tags": [
+        "graph"
+      ],
+      "signal_codes": [
+        "MISSING_COMPONENT_TRAVERSAL"
+      ],
+      "diff_signal": "Checking a single connected component misses an odd cycle in another one.",
+      "diff_keywords": [
+        "dfs",
+        "bfs"
+      ],
+      "hypothesis": "Checking a single connected component misses an odd cycle in another one.",
+      "family": "odd-cycle-in-other-component",
+      "construction": "If disconnected graphs are allowed, give vertex 1 an isolated or bipartite component. Put a three-vertex odd cycle in a separate component.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "components=2",
+        "cycle=odd"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "an isolated first vertex and a separate triangle differ under full versus single-component traversal",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-0a9423b68f68",
+      "input_shape": "grid",
+      "structure_tags": [
+        "grid"
+      ],
+      "signal_codes": [
+        "LARGE_2D_ALLOC_MLE"
+      ],
+      "diff_signal": "A matrix allocated for sparse data exceeds the memory limit before processing.",
+      "diff_keywords": [
+        "dense_2d"
+      ],
+      "hypothesis": "A matrix allocated for sparse data exceeds the memory limit before processing.",
+      "family": "dense-matrix-budget",
+      "construction": "Choose both dimensions near their maxima, with sparse or empty valid contents. For 10^4 by 10^4, a dense table requires 10^8 cells.",
+      "verdict": "MLE",
+      "language": "py",
+      "parameters": [
+        "w=bound",
+        "h=bound",
+        "sparse"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "10^8 x 8-byte CPython list slots exceed 256 MiB",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-0cd7155598f1",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "INT32_OVERFLOW"
+      ],
+      "diff_signal": "INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "int",
+        "long",
+        "gcd",
+        "op:==",
+        "return",
+        "op:>>",
+        "min",
+        "max",
+        "while",
+        "op:<<",
+        "break"
+      ],
+      "hypothesis": "Test values around sqrt(2^31-1)=46341..50001 and 10^9 products/sums",
+      "family": "consecutive-euclid-input",
+      "construction": "Choose two consecutive positive integers; run in both argument orders, then compare at the smallest legal pair.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "difference=1",
+        "reversed_order"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "2",
+        "version_id": "2-1",
+        "statement_sha256": "0b6786afc24eba52caaf4cb1970e7133ef9731e1a25ed6a134c376ea7669a72a",
+        "input_sha256": "53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3",
+        "input_bytes": 2,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 4 to 2 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-0dc62a0e6ea4",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals",
+        "sorting"
+      ],
+      "signal_codes": [],
+      "diff_signal": "diff tokens: for, map, int, op:>, append, op:==",
+      "diff_keywords": [
+        "for",
+        "map",
+        "int",
+        "op:>",
+        "append",
+        "op:==",
+        "sort"
+      ],
+      "hypothesis": "Variant diverges from reference on string boundary (Reproduced WA; shortened from 10 to 10 bytes).",
+      "family": "equal-endpoints-full-day",
+      "construction": "Use a single interval with identical start and end when the statement defines this as full-day coverage; vary the timestamp.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "n=1",
+        "start=end"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "5",
+        "version_id": "5-1",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "548568a2c51b328dea2172ecb7a648556508efc3723cfc34877aee4c6b38dad4",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 4,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-1ff46b632b0a",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_BIGINT_STR_DIGITS",
+        "FLOAT_IN_INTEGER_TASK",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: 1==0, num>0; PYTHON_BIGINT_STR_DIGITS: Reference lifts Python int->str digit limit (4300), variant does not; variant constants: 0",
+      "diff_keywords": [
+        "int",
+        "for",
+        "append",
+        "op:<=",
+        "while",
+        "op:==",
+        "break",
+        "op:>=",
+        "sqrt",
+        "op:>"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "fibonacci-square-neighbors",
+      "construction": "Pick large values from a recurrence and their immediate neighbors; include values around a square-discriminant precision boundary.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "offset=-1",
+        "offset=1"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "9",
+        "version_id": "9-1",
+        "statement_sha256": "23b1a75f01a5f5d825094d316bcd6d153cf7d2675167880ecc35a391520c9eb7",
+        "input_sha256": "51a0cf91653f664de206ba0171e049324a6de9eb12e4789e6158efe432364fbc",
+        "input_bytes": 21,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 21 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-22a10191b7a0",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar"
+      ],
+      "signal_codes": [
+        "PYTHON_BIGINT_STR_DIGITS",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "PYTHON_BIGINT_STR_DIGITS: Reference lifts Python int->str digit limit (4300), variant does not; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (1000000009, 1000000007, 10000, 100); variant constants: ",
+      "diff_keywords": [
+        "int",
+        "for",
+        "append",
+        "op:<=",
+        "while",
+        "op:==",
+        "break",
+        "op:>="
+      ],
+      "hypothesis": "Test integer with >= 4500 digits (up to 5000)",
+      "family": "integer-square-root-precision",
+      "construction": "Take a large probe near the boundary where 5*x*x+4 or 5*x*x-4 is a perfect square; put x and its two neighbors in one request list.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "x>2^53"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "9",
+        "version_id": "9-4",
+        "statement_sha256": "23b1a75f01a5f5d825094d316bcd6d153cf7d2675167880ecc35a391520c9eb7",
+        "input_sha256": "b8705949c8320b7cd3fc54c6502ed8aa520138d835b0cd3c6be3df41d3551dab",
+        "input_bytes": 22,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 22 bytes",
+        "confirm_attempts": 8,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-2a16a3d224be",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "QUADRATIC_INSORT_OR_INSERT"
+      ],
+      "diff_signal": "Inserting at position zero repeatedly shifts the entire prefix.",
+      "diff_keywords": [
+        "front_insert",
+        "insert"
+      ],
+      "hypothesis": "Inserting at position zero repeatedly shifts the entire prefix.",
+      "family": "front-insertion-shifts",
+      "construction": "Use n near the maximum and present a descending sequence. Run ascending and descending orders or compare 4k/8k/16k operations.",
+      "verdict": "TLE",
+      "language": "py",
+      "parameters": [
+        "order=descending",
+        "n=bound"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "n(n-1)/2 shifted slots versus n appends",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-33f444f1862b",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "HIGHER_LOOP_DEPTH"
+      ],
+      "diff_signal": "Enumerating distinct pairs creates quadratic insertions even with constant-time hashing.",
+      "diff_keywords": [
+        "set",
+        "unordered_map",
+        "quadratic_pairs"
+      ],
+      "hypothesis": "Enumerating distinct pairs creates quadratic insertions even with constant-time hashing.",
+      "family": "dense-unique-pair-enumeration",
+      "construction": "Encode many distinct keys, for example a range on one axis and a disjoint range on the other. Choose bounds so pair combinations stay distinct.",
+      "verdict": "TLE",
+      "language": "cpp",
+      "parameters": [
+        "pairs=unique",
+        "n=bound"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "n=100000 yields 4999950000 unordered pair insertions",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-38ffa71ff5ee",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar"
+      ],
+      "signal_codes": [
+        "FLOAT_PRECISION_NO_FIXED"
+      ],
+      "diff_signal": "Significant-digit formatting loses required absolute accuracy.",
+      "diff_keywords": [
+        "setprecision",
+        "fixed"
+      ],
+      "hypothesis": "Significant-digit formatting loses required absolute accuracy.",
+      "family": "defaultfloat-significant-digits",
+      "construction": "Choose a legal answer above 100 with nonzero fractional digits; make rounding to six significant digits exceed the required absolute error.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "answer>100",
+        "absolute_eps"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "123.456789 printed as 123.457 differs by 0.000211",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-44e149ee2f24",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "INT32_OVERFLOW"
+      ],
+      "diff_signal": "A 32-bit accumulator wraps a legal product or sum.",
+      "diff_keywords": [
+        "int32"
+      ],
+      "hypothesis": "A 32-bit accumulator wraps a legal product or sum.",
+      "family": "integer-overflow-product",
+      "construction": "Generate positive factors near 10^9 and 10^5, bounded by the statement. Compare cases just below and above the 32-bit signed maximum.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "product>2^31-1",
+        "same_sign"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "32-bit truncation changes 10^9 * 10^5",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-4ba681a7fa4b",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: i > 0; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (0, 100); variant constants: 0, 100",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "dp",
+        "for",
+        "op:!=",
+        "op:<",
+        "max",
+        "op:>",
+        "op:<="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "item-too-heavy",
+      "construction": "Use one positive-weight positive-value item whose weight exceeds capacity by exactly one; repeat at exact capacity as a control.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "n=1",
+        "weight=capacity+1"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "4",
+        "version_id": "4-4",
+        "statement_sha256": "4516173f6115730d9943110547894b76ed39b67169a07d46e36704842a328f11",
+        "input_sha256": "b3298da140cc4853d0b8a5df7b290ff7bd07a12b7a3ead7f6c0afd2eb5a30540",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 8 to 8 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-515ec1e5fc2a",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY"
+      ],
+      "diff_signal": "Converting to a set discards multiplicity needed by the objective.",
+      "diff_keywords": [
+        "set",
+        "op:=="
+      ],
+      "hypothesis": "Converting to a set discards multiplicity needed by the objective.",
+      "family": "duplicate-keys-dedup",
+      "construction": "Emit equal adjacent keys with distinct weights or IDs if allowed. Compare an all-equal case with a nearby distinct-key control.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "duplicates",
+        "multiplicity"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "set([2,2,3]) changes multiplicity from three to two",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-51ae35f930eb",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected '7', got '8'",
+      "diff_keywords": [
+        "op:>=",
+        "op:==",
+        "int",
+        "op:>",
+        "break",
+        "min",
+        "op:!="
+      ],
+      "hypothesis": "Give one side a fast early lead and the other side more late opportunities; compare earliest termination under the two wildcard assignments.",
+      "family": "optimistic-total-vs-earliest-turn",
+      "construction": "Give one side a fast early lead and the other side more late opportunities; compare earliest termination under the two wildcard assignments.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "15",
+        "version_id": "15-4",
+        "statement_sha256": "a29b1301c924789b93ee83d76273492b2444365aa9c01b39ed4ed8a14d6d3909",
+        "input_sha256": "ea8997692f7906a52218ca86efcd8b882d7871ca9ecaf8bf16833ebb0c6a69f5",
+        "input_bytes": 13,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 13 to 13 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-5974f2a040b6",
+      "input_shape": "tree",
+      "structure_tags": [
+        "tree"
+      ],
+      "signal_codes": [
+        "RECURSION_DEPTH_RISK"
+      ],
+      "diff_signal": "A DFS rooted at an endpoint follows a recursion chain of length n.",
+      "diff_keywords": [
+        "dfs",
+        "recursion",
+        "setrecursionlimit"
+      ],
+      "hypothesis": "A DFS rooted at an endpoint follows a recursion chain of length n.",
+      "family": "path-recursion-depth",
+      "construction": "Make a path 1–2–…–n rooted at an endpoint. Compare below and above the interpreter stack depth while respecting the statement limit.",
+      "verdict": "RE",
+      "language": "py",
+      "parameters": [
+        "shape=path",
+        "n>1000"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "recursive traversal reaches RecursionError at depth 1500",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-64dc09e7bd33",
+      "input_shape": "grid",
+      "structure_tags": [
+        "grid",
+        "sorting"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "UNSIGNED_UNDERFLOW",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: i >= 0; UNSIGNED_UNDERFLOW: Unsigned/size_t subtraction or decrement may wrap around; variant constants: 0",
+      "diff_keywords": [
+        "int",
+        "list",
+        "map",
+        "for",
+        "append",
+        "sorted",
+        "op:>",
+        "continue",
+        "op:==",
+        "op:<",
+        "vector",
+        "op:<<",
+        "op:>>",
+        "return",
+        "op:>=",
+        "op:!=",
+        "sort"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "tied-tournament-scores",
+      "construction": "Build scores from a valid three-vertex tournament where two vertices tie above the third; test the tied ordering without changing totals.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "n=3",
+        "tied_scores"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "7",
+        "version_id": "7-1",
+        "statement_sha256": "407c28e1120bdf51209fc2ed821aa1c3a0a5f3458999b40de63bb82b40133cfb",
+        "input_sha256": "921fe4064850b87addb5d6e80fcc2145794262ccefdf2016c62a25474f8a68f8",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 8 to 8 bytes",
+        "confirm_attempts": 4,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-68a0463cdb47",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "HIGHER_LOOP_DEPTH"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected 'no', got 'yes'",
+      "diff_keywords": [
+        "for",
+        "int",
+        "op:>",
+        "while",
+        "op:==",
+        "continue",
+        "break",
+        "op:>="
+      ],
+      "hypothesis": "Create a target whose next symbol is missing from the chosen parity class and let the last candidate index have the opposite parity.",
+      "family": "backward-scan-no-match",
+      "construction": "Create a target whose next symbol is missing from the chosen parity class and let the last candidate index have the opposite parity.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "16",
+        "version_id": "16-4",
+        "statement_sha256": "76d81ab7c3b0ebf75877586201e269183370b10fa18920ca2a4d46d9563cce3d",
+        "input_sha256": "9a03eb74e6fefba385a3b6cf24e63e7d626099cb525a312f20e43e9cfcdf2f3e",
+        "input_bytes": 7,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 7 to 7 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-755dc3379d6e",
+      "input_shape": "graph",
+      "structure_tags": [
+        "graph"
+      ],
+      "signal_codes": [
+        "INT32_OVERFLOW"
+      ],
+      "diff_signal": "INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "deque",
+        "inf",
+        "int",
+        "op:>>",
+        "vector",
+        "for",
+        "push_back",
+        "queue",
+        "bfs",
+        "op:==",
+        "pop",
+        "while",
+        "return",
+        "op:!=",
+        "op:<<",
+        "op:<="
+      ],
+      "hypothesis": "Test values around sqrt(2^31-1)=46341..50001 and 10^9 products/sums",
+      "family": "reversed-route-endpoints",
+      "construction": "Build a three-vertex path and query its endpoints in descending ID order; add the forward-order control without changing the graph.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "n=3",
+        "source>target"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "8",
+        "version_id": "8-1",
+        "statement_sha256": "5945485e9df3258d5c97aef9327a3e80060e313297b5d578c28e34a42d198296",
+        "input_sha256": "f7537f6f8868f95d58206f4a874d691ffc942c3376620be11531ddbb79d10b12",
+        "input_bytes": 16,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 16 to 16 bytes",
+        "confirm_attempts": 6,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-75c5ae121394",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_SLOW_IO",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: time != 0, tek_time != 0; PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; variant constants: 0, 1000000000000000000",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "dict",
+        "min",
+        "sort",
+        "op:!=",
+        "op:>=",
+        "op:=="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "bundle-ceil-boundary",
+      "construction": "Choose demand immediately above a power-of-two bundle size; make the next-size bundle cheaper than any exact combination.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "demand=2^k+1"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "6",
+        "version_id": "6-1",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "1074c536278069550575c99ac6e7ecda600cfabe3d79a8d0b77cf5bad0a35d00",
+        "input_bytes": 69,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 70 to 69 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-777e405f66cb",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals"
+      ],
+      "signal_codes": [
+        "QUADRATIC_INSORT_OR_INSERT"
+      ],
+      "diff_signal": "Binary search cannot remove the linear insertion cost.",
+      "diff_keywords": [
+        "bisect",
+        "insort"
+      ],
+      "hypothesis": "Binary search cannot remove the linear insertion cost.",
+      "family": "binary-insertion-descending",
+      "construction": "Make event times strictly decrease so bisect.insort inserts at the front each time; double the event count while staying within the bounds.",
+      "verdict": "TLE",
+      "language": "py",
+      "parameters": [
+        "order=descending",
+        "events=bound"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "observed scaling of bisect.insort versus sorted",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-7e75f0491a3a",
+      "input_shape": "scalar",
+      "structure_tags": [
+        "scalar"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: m == 1; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (1,); variant constants: 1",
+      "diff_keywords": [
+        "map",
+        "int",
+        "op:>",
+        "return",
+        "set",
+        "op:==",
+        "op:>=",
+        "max",
+        "for",
+        "op:!=",
+        "continue",
+        "pop"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "unbounded-building-capacity",
+      "construction": "Use a building with one floor and a flat whose known entrance is the first; probe multiple apartment capacities consistent with the observation.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "floors=1",
+        "entrance=1"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "1",
+        "version_id": "1-1",
+        "statement_sha256": "a29657f6dacb5d3a33e0d3cdc45bf3ebd2ea1e4c17375d4288c34a0f0afc50cb",
+        "input_sha256": "f689da2d4aa5cb910452bb14b178ca4473a49cf128975d066e9291d2f1bbc719",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-801baee2be5a",
+      "input_shape": "tree",
+      "structure_tags": [
+        "tree"
+      ],
+      "signal_codes": [
+        "HARDCODED_ROOT"
+      ],
+      "diff_signal": "Assuming vertex 1 is the root loses a reachable portion of the tree.",
+      "diff_keywords": [
+        "root",
+        "dfs"
+      ],
+      "hypothesis": "Assuming vertex 1 is the root loses a reachable portion of the tree.",
+      "family": "nondefault-root-labeling",
+      "construction": "Generate a small rooted tree with a root other than 1; permute records and labels consistently while preserving the same rooted structure.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "root!=1",
+        "permute_labels"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "relabeling a rooted chain preserves its root-subtree size; starting from leaf 1 does not",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-80bd6bbd2567",
+      "input_shape": "geometry",
+      "structure_tags": [
+        "geometry",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "INT32_OVERFLOW",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: 2 == 1; INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers; variant constants: 1",
+      "diff_keywords": [
+        "int",
+        "long",
+        "op:>>",
+        "op:<",
+        "op:>",
+        "vector",
+        "for",
+        "return",
+        "op:==",
+        "op:<<",
+        "op:<=",
+        "op:!=",
+        "min",
+        "max"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "degenerate-point-boundary",
+      "construction": "For tasks permitting a one-vertex polygon, probe the coincident point and one adjacent lattice point as separate controls.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "n=1",
+        "coincident_point"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "10",
+        "version_id": "10-3",
+        "statement_sha256": "92b77944172a90c6df1f66d722d87701148ce5be2aa2547ba0c1c0837d3eb317",
+        "input_sha256": "1c39313788c5f1c1519a968452fbc7e687d927a60c70787f2e5598fabfec18c1",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 10 bytes",
+        "confirm_attempts": 11,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-8cf383922379",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY"
+      ],
+      "diff_signal": "Initializing the running maximum to zero breaks on all-negative arrays.",
+      "diff_keywords": [
+        "op:<",
+        "op:>"
+      ],
+      "hypothesis": "Initializing the running maximum to zero breaks on all-negative arrays.",
+      "family": "negative-values-zero-initialization",
+      "construction": "When signs are allowed, emit an all-negative array using repeated minima and run a control where one value crosses zero.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "all_negative",
+        "max=-1"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "max(-4,-1,-2) is -1 while max initialized to 0 returns 0",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-935e53590921",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "BUFFER_BOUND",
+        "COMPARISON_BOUNDARY"
+      ],
+      "diff_signal": "Using an inclusive upper endpoint probes one position beyond a fixed buffer.",
+      "diff_keywords": [
+        "window",
+        "op:<="
+      ],
+      "hypothesis": "Using an inclusive upper endpoint probes one position beyond a fixed buffer.",
+      "family": "fixed-window-endpoint",
+      "construction": "Use a window of exactly K elements ending at n-1. Probe K-1/K/K+1 where allowed and vary the start position independently.",
+      "verdict": "RE",
+      "language": "cpp",
+      "parameters": [
+        "n=k",
+        "window_end=n-1"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "an inclusive end bound addresses slot K in a K-slot buffer",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-99c2a67b77d5",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected '6', got '7'",
+      "diff_keywords": [
+        "for",
+        "int",
+        "op:==",
+        "while",
+        "op:<<",
+        "op:>",
+        "break",
+        "op:>>"
+      ],
+      "hypothesis": "Fix alternating turns so a lead becomes decisive immediately after one side moves; probe one extra success on the opponent's adjacent turn.",
+      "family": "remaining-turn-off-by-one",
+      "construction": "Fix alternating turns so a lead becomes decisive immediately after one side moves; probe one extra success on the opponent's adjacent turn.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "15",
+        "version_id": "15-3",
+        "statement_sha256": "a29b1301c924789b93ee83d76273492b2444365aa9c01b39ed4ed8a14d6d3909",
+        "input_sha256": "69fffdc73be4805dbc5e034c9e1e7cbb5feaac4342a2a0118f41d719a4edfb31",
+        "input_bytes": 13,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 13 to 13 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-9a2d4a896511",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "geometry",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "LARGE_2D_ALLOC_MLE",
+        "RECURSION_DEPTH_RISK",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected 'yes', got 'no'",
+      "diff_keywords": [
+        "int",
+        "while",
+        "list",
+        "map",
+        "for",
+        "set",
+        "bisect",
+        "deque",
+        "op:!=",
+        "return",
+        "op:<=",
+        "op:<",
+        "op:==",
+        "continue",
+        "break",
+        "min",
+        "op:>=",
+        "op:>",
+        "append"
+      ],
+      "hypothesis": "Use a non-square grid with one valid tick or an uncovered cell in the longer dimension; compare transposed dimensions.",
+      "family": "rectangular-grid-inner-loop-bound",
+      "construction": "Use a non-square grid with one valid tick or an uncovered cell in the longer dimension; compare transposed dimensions.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "18",
+        "version_id": "18-4",
+        "statement_sha256": "0fc9333e4ad9140e4b3af9d1ccdd3a1f013993e264f53b8f929dd1cbd6463353",
+        "input_sha256": "834d779c82ba81f5953b2267e3819f8371531cc732a2c293e4c12659cdfa779d",
+        "input_bytes": 16,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 16 to 16 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-9f305bab6d81",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "PYTHON_SLOW_IO",
+        "HIGHER_LOOP_DEPTH"
+      ],
+      "diff_signal": "PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; HIGHER_LOOP_DEPTH: Variant loop nesting depth (2) exceeds reference (1)",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "break",
+        "sorted",
+        "dp",
+        "op:>=",
+        "continue",
+        "min"
+      ],
+      "hypothesis": "Scale query/line count to maximum valid input size for TLE",
+      "family": "bundle-large-cost-range",
+      "construction": "Set several bundle prices near the legal maximum and compare costs for demand around the largest relevant power of two.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "price=max",
+        "demand=2^k±1"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "6",
+        "version_id": "6-2",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "1074c536278069550575c99ac6e7ecda600cfabe3d79a8d0b77cf5bad0a35d00",
+        "input_bytes": 69,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 70 to 69 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-a08dabf32850",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected 'no', got 'yes'",
+      "diff_keywords": [
+        "op:>",
+        "while",
+        "op:<",
+        "op:==",
+        "op:>=",
+        "continue",
+        "for",
+        "op:!=",
+        "break"
+      ],
+      "hypothesis": "Use repeated letters with both occurrence parities; choose a target matchable left-to-right but not with the allowed suffix deletion parity.",
+      "family": "forward-greedy-parity",
+      "construction": "Use repeated letters with both occurrence parities; choose a target matchable left-to-right but not with the allowed suffix deletion parity.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "16",
+        "version_id": "16-1",
+        "statement_sha256": "76d81ab7c3b0ebf75877586201e269183370b10fa18920ca2a4d46d9563cce3d",
+        "input_sha256": "9a03eb74e6fefba385a3b6cf24e63e7d626099cb525a312f20e43e9cfcdf2f3e",
+        "input_bytes": 7,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 7 to 7 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-aee330fe6cf8",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected '6', got '7'",
+      "diff_keywords": [
+        "for",
+        "int",
+        "op:==",
+        "op:!=",
+        "op:>",
+        "break"
+      ],
+      "hypothesis": "Alternate two players. Make the early turns undecided with wildcards; compare finishing turn when assigning all early wildcards to either side.",
+      "family": "pessimistic-greedy-turns",
+      "construction": "Alternate two players. Make the early turns undecided with wildcards; compare finishing turn when assigning all early wildcards to either side.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "15",
+        "version_id": "15-1",
+        "statement_sha256": "a29b1301c924789b93ee83d76273492b2444365aa9c01b39ed4ed8a14d6d3909",
+        "input_sha256": "69fffdc73be4805dbc5e034c9e1e7cbb5feaac4342a2a0118f41d719a4edfb31",
+        "input_bytes": 13,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 13 to 13 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-c081d1279e65",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "array",
+        "sorting"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "INT32_OVERFLOW",
+        "UNSIGNED_UNDERFLOW",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: mn_ind == -1, 1 < dist, 1 >= 1; INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers; variant constants: -1, 1, 239, 99999999, 1",
+      "diff_keywords": [
+        "stack",
+        "op:<",
+        "op:>",
+        "set",
+        "map",
+        "queue",
+        "deque",
+        "unordered_map",
+        "return",
+        "long",
+        "double",
+        "int",
+        "vector",
+        "for",
+        "op:<=",
+        "push_back",
+        "op:>>",
+        "dijkstra",
+        "op:==",
+        "break",
+        "insert",
+        "while",
+        "op:<<",
+        "op:!="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "nested-filename-prefixes",
+      "construction": "Build distinct words all on one prefix chain. Query a middle word twice, then alternate between the shortest and longest words.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "n=8",
+        "repeated_query"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "3",
+        "version_id": "3-1",
+        "statement_sha256": "fc74c187321bb4ebe91324e5f650bf33ccdbec73249db4f8e274c69e5d916396",
+        "input_sha256": "23eb31c180168095a0d6c8e2663086f0afcc12ff8816d8a0aa6a8b21b74136ff",
+        "input_bytes": 56,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 56 to 56 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-c492d7db9c00",
+      "input_shape": "grid",
+      "structure_tags": [
+        "grid",
+        "array",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_SLOW_IO",
+        "RECURSION_DEPTH_RISK",
+        "FLOAT_IN_INTEGER_TASK",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected '-1', got '0'",
+      "diff_keywords": [
+        "return",
+        "int",
+        "for",
+        "op:==",
+        "set",
+        "append",
+        "continue",
+        "op:!=",
+        "while",
+        "op:>",
+        "max",
+        "setrecursionlimit",
+        "map",
+        "list",
+        "deque",
+        "float",
+        "inf",
+        "mod",
+        "gcd"
+      ],
+      "hypothesis": "Take a mixed binary array containing both zero and one; set the shift to the array length so every position maps to itself.",
+      "family": "cyclic-shift-identity",
+      "construction": "Take a mixed binary array containing both zero and one; set the shift to the array length so every position maps to itself.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "19",
+        "version_id": "19-3",
+        "statement_sha256": "fe3d4ffbb17c234ceab8c8797953fe074905b41553d463b0707944b02073e2fd",
+        "input_sha256": "d64e6d0bc494d789c02b2bf673e2df3d184b9abffd0acc6169e31377cc00020b",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-c5f270bd94e5",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [],
+      "diff_signal": "diff tokens: list, map, int, for, op:!=, op:<",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "op:!=",
+        "op:<",
+        "max",
+        "op:<=",
+        "op:==",
+        "op:>"
+      ],
+      "hypothesis": "Variant diverges from reference on string boundary (Reproduced WA; shortened from 12 to 12 bytes).",
+      "family": "knapsack-equal-weights",
+      "construction": "Pick capacity equal to either of two equal-weight items; put the lower-value item first so only the second choice is optimal.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "n=2",
+        "equal_weights"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "4",
+        "version_id": "4-1",
+        "statement_sha256": "4516173f6115730d9943110547894b76ed39b67169a07d46e36704842a328f11",
+        "input_sha256": "d0b36f686cf47145c84c6f2ff2cb4d39e16fef1f034a817bb732333a64d320ea",
+        "input_bytes": 12,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 12 to 12 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-d9a2eeb7341e",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals",
+        "sorting"
+      ],
+      "signal_codes": [
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "SUSPECT_CONSTANTS: Variant contains constants absent in reference: (23,); variant constants: 23",
+      "diff_keywords": [
+        "for",
+        "map",
+        "int",
+        "op:>",
+        "append",
+        "op:<",
+        "sort",
+        "op:=="
+      ],
+      "hypothesis": "Probe C-1, C, C+1 around each suspect threshold",
+      "family": "overlap-across-midnight",
+      "construction": "Use one cyclic interval that crosses midnight and one early-morning interval ending just after it; vary the shared endpoint.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "n=2",
+        "wrap_midnight"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "5",
+        "version_id": "5-5",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "e5f3d8d571673b4cd25bcc428d9d569aa0a0f2573728cbad0e29d7764e595a75",
+        "input_bytes": 19,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 19 to 19 bytes",
+        "confirm_attempts": 7,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-db6909582ff4",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "multi_test"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "RECURSION_DEPTH_RISK",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "Token mismatch at index 0: expected '6', got '10'",
+      "diff_keywords": [
+        "for",
+        "int",
+        "op:==",
+        "op:<",
+        "op:<=",
+        "while",
+        "op:>",
+        "break",
+        "op:!=",
+        "op:>=",
+        "continue",
+        "return",
+        "append"
+      ],
+      "hypothesis": "Place a wildcard on a turn when its player trails. Vary the lead so the same index is revisited after the remaining-turn counter changes.",
+      "family": "wildcard-loop-without-advance",
+      "construction": "Place a wildcard on a turn when its player trails. Vary the lead so the same index is revisited after the remaining-turn counter changes.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev_training",
+        "problem_id": "15",
+        "version_id": "15-5",
+        "statement_sha256": "a29b1301c924789b93ee83d76273492b2444365aa9c01b39ed4ed8a14d6d3909",
+        "input_sha256": "211af631c111e05ddb09dafc4fcf780af182866d2ff7f25110d52020475845e9",
+        "input_bytes": 13,
+        "confirmed_verdict": "WA",
+        "confirm_attempts": 2,
+        "confirm_reason": "Reproduced WA; shortened from 13 to 13 bytes",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-dcf422003ddd",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals",
+        "sorting"
+      ],
+      "signal_codes": [
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "HIGHER_LOOP_DEPTH: Variant loop nesting depth (2) exceeds reference (1); SUSPECT_CONSTANTS: Variant contains constants absent in reference: (24,); variant constants: 24",
+      "diff_keywords": [
+        "max",
+        "min",
+        "op:>",
+        "op:==",
+        "return",
+        "for",
+        "map",
+        "int",
+        "append",
+        "op:!=",
+        "op:<",
+        "sort",
+        "sorted"
+      ],
+      "hypothesis": "Scale input N/length toward statement max to expose TLE",
+      "family": "multiple-wrapping-intervals",
+      "construction": "Use two intervals that wrap around the day boundary and one that starts after midnight; place all endpoints at distinct nearby hours.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "n=3",
+        "wrap_midnight"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "5",
+        "version_id": "5-4",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "3e5959ff7dfb5dafea11d17bf622451631217fdbe06d9c9b8caef201bcf42078",
+        "input_bytes": 28,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 28 to 28 bytes",
+        "confirm_attempts": 8,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-e2c47d4bfe09",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "BUFFER_BOUND"
+      ],
+      "diff_signal": "An implementation indexes the first element even when zero elements are legal.",
+      "diff_keywords": [
+        "op:<="
+      ],
+      "hypothesis": "An implementation indexes the first element even when zero elements are legal.",
+      "family": "empty-first-access",
+      "construction": "If the lower bound allows zero, emit n=0 and omit elements; use n=1 and n=2 with the same value as adjacent controls.",
+      "verdict": "RE",
+      "language": "py",
+      "parameters": [
+        "n=0",
+        "n=1",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "first-element access on a legal empty array raises IndexError",
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-e39c6713f798",
+      "input_shape": "geometry",
+      "structure_tags": [
+        "geometry",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "FLOAT_IN_INTEGER_TASK"
+      ],
+      "diff_signal": "FLOAT_IN_INTEGER_TASK: Variant introduces floating-point arithmetic in an integer reference problem",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "unordered_map",
+        "long",
+        "int",
+        "op:>>",
+        "vector",
+        "for",
+        "return",
+        "op:==",
+        "op:<<",
+        "double",
+        "op:<=",
+        "op:!=",
+        "op:>=",
+        "min",
+        "max",
+        "push_back",
+        "break"
+      ],
+      "hypothesis": "Probe IEEE-754 reciprocals (e.g. 49, 29, 7) and precision loss on large integers",
+      "family": "axis-aligned-vertex-query",
+      "construction": "Choose an axis-aligned edge or a legal degenerate polygon; query exactly on a vertex and one unit to either side.",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "on_vertex",
+        "axis_aligned"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "10",
+        "version_id": "10-2",
+        "statement_sha256": "92b77944172a90c6df1f66d722d87701148ce5be2aa2547ba0c1c0837d3eb317",
+        "input_sha256": "058d6c748569f0a56f1bf95ed47ea3337397535793cf906e9c503a658212fc30",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 23 to 8 bytes",
+        "confirm_attempts": 11,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-e7590c249d34",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_SLOW_IO",
+        "FLOAT_IN_INTEGER_TASK",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: ost == 0; PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; variant constants: 0",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "break",
+        "float",
+        "inf",
+        "op:=="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "bundle-cost-normalization",
+      "construction": "Make a larger bundle cheaper than one smaller bundle, and set demand below the larger capacity; compare with exact demand.",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "larger_bundle_cheaper"
+      ],
+      "verification": {
+        "source_dataset": "problems",
+        "problem_id": "6",
+        "version_id": "6-5",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "c7172524fe0fc48d61c3b075be5d69bcf6eee30e15a50341745371a7081aaaa2",
+        "input_bytes": 67,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 68 to 67 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-f288e564dc3e",
+      "input_shape": "array",
+      "structure_tags": [
+        "array"
+      ],
+      "signal_codes": [
+        "HIGHER_LOOP_DEPTH"
+      ],
+      "diff_signal": "An endpoint pivot creates a subproblem of size n-1 at every split.",
+      "diff_keywords": [
+        "sort",
+        "pivot"
+      ],
+      "hypothesis": "An endpoint pivot creates a subproblem of size n-1 at every split.",
+      "family": "one-sided-quicksort",
+      "construction": "Emit ascending and descending distinct arrays plus alternating extrema. Compare doubling sizes against a shuffled permutation of the same values.",
+      "verdict": "TLE",
+      "language": "cpp",
+      "parameters": [
+        "order=monotone",
+        "pivot=endpoint"
+      ],
+      "verification": {
+        "source_dataset": "synthetic_mechanisms",
+        "verification_kind": "local_mechanism_probe",
+        "confirmed_mechanism": "endpoint pivot performs n(n-1)/2 comparisons on monotone keys",
+        "reverified": true
+      }
+    }
+  ]
+}

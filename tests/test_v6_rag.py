@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from bisect import insort
+from collections import Counter
+from ctypes import c_int32, sizeof, c_void_p
+from dataclasses import replace
+from itertools import combinations
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,12 +19,23 @@ from harness.strategies.rag_bank import (
     RagBank,
     RagCard,
     build_rag_bank,
+    compute_bank_version,
+    extract_diff_keywords,
+    infer_expected_verdict,
     make_card_id,
     statement_fingerprint,
 )
-from harness.strategies.rag_eval import ArmMetrics, decide_rag_adoption, run_ab_evaluation
+from harness.strategies.rag_eval import (
+    ArmMetrics,
+    _V8_HOLDOUT,
+    _check_coloring,
+    _holdout_graph,
+    _validate_arrays,
+    decide_rag_adoption,
+    run_ab_evaluation,
+)
 from harness.strategies.rag_retriever import format_retrieved_cards, retrieve_cards
-from harness.strategies.signals import analyze_variant
+from harness.strategies.signals import StaticSignal, SuspectCard, analyze_variant
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import TaskProfile
 
@@ -326,6 +342,12 @@ class RagEvalDecisionTest(unittest.TestCase):
         self.assertFalse(decide_rag_adoption(base, tied)["enable_by_default"])
         self.assertFalse(decide_rag_adoption(base, noisy)["enable_by_default"])
 
+    def test_inconclusive_replay_cannot_enable_rag(self):
+        baseline = ArmMetrics(arm="base", versions_checked=2, confirmed_hacks=1)
+        rag = ArmMetrics(arm="rag", versions_checked=2, confirmed_hacks=2,
+                         inconclusive=[{"version": "H-3", "reason": "deadline exceeded"}])
+        self.assertFalse(decide_rag_adoption(baseline, rag)["enable_by_default"])
+
     def test_ab_evaluation_runs_end_to_end_on_holdout_fixture(self):
         bank, _ = build_rag_bank(
             [
@@ -381,6 +403,173 @@ class RagEvalDecisionTest(unittest.TestCase):
             bad.write_text(json.dumps({"schema_version": 999, "cards": []}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 RagBank.load(bad)
+
+
+class RagV8Test(unittest.TestCase):
+    def setUp(self):
+        self.bank = RagBank.load(Path(__file__).resolve().parents[1] / "fixtures" / "rag_bank_v8.json")
+
+    def test_bank_retains_v6_and_excludes_holdout_and_final_hashes(self):
+        v6 = RagBank.load(Path(__file__).resolve().parents[1] / "fixtures" / "rag_bank_v6.json")
+        self.assertTrue({card.card_id for card in v6.cards} <= {card.card_id for card in self.bank.cards})
+        self.assertEqual(len(self.bank.cards), len({card.card_id for card in self.bank.cards}))
+        self.assertEqual(self.bank.bank_version, compute_bank_version(
+            self.bank.cards, self.bank.excluded_statement_sha256, release="v8",
+        ))
+        self.assertGreaterEqual(len(self.bank.cards), 35)
+        self.assertLessEqual(len(self.bank.cards), 45)
+        self.assertEqual(len(self.bank.excluded_statement_sha256), 8)
+        self.assertTrue(set(_V8_HOLDOUT.values()) <= set(self.bank.excluded_statement_sha256))
+        sources = Counter(card.verification["source_dataset"] for card in self.bank.cards)
+        self.assertEqual(sources, {"problems": 18, "problems_dev_training": 8, "synthetic_mechanisms": 15})
+        for card in self.bank.cards:
+            with self.subTest(card=card.card_id):
+                self.assertTrue(card.construction)
+                self.assertTrue(card.verification["reverified"])
+                self.assertNotIn(card.verification.get("statement_sha256"), self.bank.excluded_statement_sha256)
+                if card.verification["source_dataset"] == "problems_dev_training":
+                    self.assertIn(card.verification["problem_id"], {str(i) for i in range(14, 21)})
+                    self.assertGreaterEqual(card.verification["confirm_attempts"], 2)
+
+    def test_limits_and_leak_filters_cannot_be_bypassed_by_callers(self):
+        statement = "Sort an array of integers.\nRead the array.\n"
+        duplicate = _make_card(problem_id="different-id", version_id="D-1", statement_text=statement)
+        same_id = _make_card(problem_id="current", version_id="C-1", statement_text="Different statement")
+        held_out = _make_card(problem_id="held-out", version_id="H-1", statement_text="Other holdout")
+        unverified = _make_card(problem_id="unverified", version_id="U-1", statement_text="Unverified", reverified=False)
+        alternatives = [replace(duplicate, card_id=f"eligible-{i}", family=f"family-{i}",
+                                hypothesis=recipe, construction=recipe, verification={"reverified": True})
+                        for i, recipe in enumerate(("Repeat the pivot across neighboring positions",
+                                                   "Place a marker near a trailing boundary",
+                                                   "Generate alternating extrema below the cutoff",
+                                                   "Compare reverse and ascending orders"))]
+        bank = RagBank(1, "fixture", [], [held_out.verification["statement_sha256"]],
+                       [duplicate, same_id, held_out, unverified, *alternatives])
+        ref, var = "sort(a)\nif n <= 2: pass\n", "sort(a)\nif n < 2: pass\n"
+        results = retrieve_cards(
+            bank, statement="\ufeff" + statement.replace("\n", "\r\n"), reference_src=ref, variant_src=var,
+            suspect_card=analyze_variant(ref, var, "py"), exclude_problem_id="current",
+            exclude_statement_sha256="incorrect-hash", max_cards=20, max_tokens=10000, min_score=0.35,
+        )
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(item.card.card_id.startswith("eligible-") for item in results))
+        rendered = format_retrieved_cards(results * 4, max_tokens=10000)
+        self.assertEqual(len(rendered), 2)
+        self.assertLessEqual(estimate_tokens(rendered), 300)
+
+    def test_resource_specific_diff_retrieves_mechanism(self):
+        cases = [
+            ("A grid matrix of cells", "sparse = {}", "grid = [[0]*width for _ in range(height)]",
+             "MEMORY_ALLOC_RISK", "dense_2d", "MLE", "dense-matrix-budget"),
+            ("An array of numbers", "values.append(x)", "values.insert(0, x)",
+             "QUADRATIC_INSORT_OR_INSERT", "front_insert", "TLE", "front-insertion-shifts"),
+            ("An array of integers", "total += int64_t(x) * y", "total += int32_t(x) * y",
+             "INT32_PRODUCT", "int32", "WA", "integer-overflow-product"),
+        ]
+        for statement, ref, var, signal, keyword, verdict, family in cases:
+            with self.subTest(family=family):
+                suspect = SuspectCard("py", signals=(StaticSignal(signal, "high", "Example", "Probe"),))
+                words = extract_diff_keywords(ref, var)
+                self.assertIn(keyword, words)
+                self.assertEqual(infer_expected_verdict(suspect, words), verdict)
+                cards = retrieve_cards(self.bank, statement=statement, reference_src=ref, variant_src=var,
+                                       suspect_card=suspect)
+                self.assertEqual(cards[0].card.family, family)
+
+    def test_holdout_rejects_invalid_edges_and_dependent_array_bounds(self):
+        _holdout_graph(b"3 1\n1 3\n3\n2 3 1\n1 3 1\n3\n")
+        for data in (b"3 1\n1 4\n1\n3\n", b"3 0\n2\n2 1 3\n3\n", b"2 0\n1\n1 1 2\n"):
+            with self.assertRaises(ValueError):
+                _holdout_graph(data)
+        with self.assertRaises(ValueError):
+            _validate_arrays(b"1\n2\n1 1\n", coloring=False)
+        with self.assertRaises(ValueError):
+            _validate_arrays(b"1\n2 3\n1 2\n", coloring=True)
+
+    def test_holdout_coloring_oracle_accepts_alternatives_and_requires_optimum(self):
+        data = "1\n4 2\n1 1 2 3\n"
+        reference = "1 2 1 2\n"
+        self.assertTrue(_check_coloring(data, reference, "2 1 2 1\n").ok)
+        for output in ("1 1 2 2\n", "1 2 0 0\n", "1 2 2 2\n", "1 2 1 3\n"):
+            self.assertFalse(_check_coloring(data, reference, output).ok)
+
+    def test_synthetic_numeric_memory_and_resource_mechanisms(self):
+        product = 10**9 * 10**5
+        self.assertNotEqual(c_int32(product).value, product)
+        value = 123.456789
+        self.assertGreater(abs(float(format(value, ".6g")) - value), 1e-6)
+        self.assertGreater(10_000**2 * sizeof(c_void_p), 256 * 1024**2)
+        for n in (8, 16, 32):
+            values = []
+            front = []
+            shifted = 0
+            for x in reversed(range(n)):
+                shifted += len(values)
+                insort(values, x)
+                front.insert(0, x)
+            self.assertEqual(values, list(range(n)))
+            self.assertEqual(front, values)
+            self.assertEqual(shifted, n * (n - 1) // 2)
+            self.assertEqual(len(set(combinations(values, 2))), shifted)
+            # A last-element pivot has an empty right side on every partition.
+            pivot_comparisons = 0
+            while len(values) > 1:
+                pivot = values.pop()
+                pivot_comparisons += len(values)
+                values = [x for x in values if x < pivot]
+            self.assertEqual(pivot_comparisons, shifted)
+        self.assertEqual(100_000 * 99_999 // 2, 4_999_950_000)
+
+    def test_synthetic_empty_recursion_duplicate_and_state_mechanisms(self):
+        def follow_path(n):
+            return 0 if n == 0 else 1 + follow_path(n - 1)
+
+        self.assertEqual(follow_path(7), 7)
+        with self.assertRaises(RecursionError):
+            follow_path(10000)
+        empty = []
+        with self.assertRaises(IndexError):
+            _ = empty[0]
+        width = 2
+        window = [0] * width
+        with self.assertRaises(IndexError):
+            _ = window[width]
+        self.assertEqual(len(set([2, 2, 3])), 2)
+        self.assertEqual(max([-4, -1, -2]), -1)
+        seen = set()
+        counts = []
+        for items in ([1, 2], [1, 2]):
+            counts.append(len(set(items) - seen))
+            seen.update(items)
+        self.assertEqual(counts, [2, 0])
+
+    def test_synthetic_graph_component_and_root_mechanisms(self):
+        def is_bipartite(graph, starts):
+            colors = {}
+            for start in starts:
+                if start in colors:
+                    continue
+                stack = [start]
+                colors[start] = 0
+                while stack:
+                    node = stack.pop()
+                    for neighbor in graph[node]:
+                        if neighbor not in colors:
+                            colors[neighbor] = 1 - colors[node]
+                            stack.append(neighbor)
+                        elif colors[neighbor] == colors[node]:
+                            return False
+            return True
+
+        graph = {1: [], 2: [3, 4], 3: [2, 4], 4: [2, 3]}
+        self.assertTrue(is_bipartite(graph, [1]))
+        self.assertFalse(is_bipartite(graph, graph))
+        children = {3: [2], 2: [1], 1: []}
+        def subtree_size(root):
+            return 1 + sum(subtree_size(child) for child in children[root])
+
+        self.assertEqual(subtree_size(3), 3)
+        self.assertEqual(subtree_size(1), 1)
 
 
 if __name__ == "__main__":
