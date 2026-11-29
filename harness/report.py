@@ -33,6 +33,7 @@ from harness.strategies.generator_synthesis import (
 from harness.strategies.isolated_worker import IsolatedWorker
 from harness.strategies.mutations import apply_mutations
 from harness.strategies.qwen_client import QWEN_MODEL, call_qwen, extract_json_content
+from harness.strategies.search_artifacts import candidate_record, task_fingerprint
 from harness.strategies.signals import SuspectCard, analyze_variant, cpu_growth
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.strategies.universal_fuzzer import generate_universal_cases
@@ -72,6 +73,8 @@ class VersionOutcome:
     elapsed_seconds: float = 0.0
     tokens: int = 0
     _best_data: bytes | None = field(default=None, repr=False)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    search_candidate: dict[str, Any] | None = None
 
     def maybe_record_hack(
         self,
@@ -119,6 +122,7 @@ class VersionOutcome:
             "rejected": self.rejected[-10:],
             "elapsed_seconds": round(self.elapsed_seconds, 3),
             "tokens": self.tokens,
+            "search_candidate": self.search_candidate,
         }
 
 
@@ -143,6 +147,7 @@ class _TaskContext:
     restored_profile: dict[str, Any] | None = None
     synthesis_rounds: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     task_status: str = "completed"
+    seen_inputs: set[str] = field(default_factory=set)
 
 
 def _git_head(repo_root: Path, timeout: float) -> str:
@@ -477,6 +482,14 @@ def run_autonomous_pipeline(
         out.input_path = str(saved)
         out.replay_manifest = str(manifest)
         out.repro_command = replay_command(manifest)
+        provenance = out.provenance
+        out.search_candidate = candidate_record(
+            ctx.fingerprint, vid, confirmed.data, saved,
+            family=provenance.get("family", strategy or "local"), seed=provenance.get("seed", seed),
+            hypothesis=provenance.get("hypothesis") or evidence, verdict=verdict,
+        )
+        if provenance.get("parameters"):
+            out.search_candidate["parameters"] = provenance["parameters"]
         out.stop_reason = "Repeated locally with the recorded profile"
         persist_and_build_report()
 
@@ -488,6 +501,10 @@ def run_autonomous_pipeline(
                 {"input": ev.input_name, "reference": ev.reference.verdict, "reason": ev.reference.reason}
             )
             return
+        checked = {v.version_id for v in ev.versions}
+        open_ids = {vid for vid, outcome in ctx.outcomes.items() if outcome.status != "hacked"}
+        if checked == open_ids and all(v.verdict == "OK" or v.is_hack for v in ev.versions):
+            ctx.seen_inputs.add(sha256(data).hexdigest())
         for v in ev.versions:
             out = ctx.outcomes[v.version_id]
             if v.verdict not in {"SKIPPED_BUDGET", "COMPILE_ERROR", "LAUNCH_ERROR"}:
@@ -548,6 +565,7 @@ def run_autonomous_pipeline(
                 "status": status,
                 **profile_metadata,
                 "self_check_errors": ctx.self_check_errors,
+                "task_fingerprint": ctx.fingerprint,
                 "observations": ctx.observations[-25:],
                 "synthesis_rounds": ctx.synthesis_rounds,
                 "fingerprint": ctx.fingerprint,
@@ -773,9 +791,11 @@ def run_autonomous_pipeline(
                         ctx.pid, vid, ctx.statement, ctx.ref_src, ctx.var_sources[vid], ctx.cards[vid], ctx.profile,
                         runner, open_versions=versions, budget=budget if saved_replies is None else None,
                         worker=worker, max_iterations=max_synth_iters, seed=seed, deadline=probe_end,
-                        raw_replies=saved_replies,
+                        raw_replies=saved_replies, seen_inputs=ctx.seen_inputs,
                     )
                     found = rep.hacked_inputs
+                    for hv in found:
+                        ctx.outcomes[hv].provenance = rep.provenance.get(hv, {})
                     for iteration in rep.iterations:
                         ctx.synthesis_rounds.setdefault(vid, []).append(iteration.to_dict())
                         if iteration.error:

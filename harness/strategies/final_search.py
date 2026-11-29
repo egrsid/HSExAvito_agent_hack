@@ -15,6 +15,7 @@ from time import monotonic
 
 from harness.checkers.base import check_default_tokens
 from harness.runner import ProblemRunner
+from harness.strategies.search_artifacts import candidate_record, task_fingerprint
 from harness.task_profile import load_declarative_profile, make_header_witness_checker, self_check
 
 
@@ -210,6 +211,7 @@ def run_final_search(
         now = monotonic()
         task_deadline = now + max(0, deadline - now) / (len(tasks) - index)
         reference_src = reference.source_path.read_text(encoding="utf-8-sig")
+        fingerprint = task_fingerprint(directory, [reference.source_path, *(spec.source_path for spec in variants)])
         profile_data = load_declarative_profile(directory, pid)
         profile = None
         profile_issues = []
@@ -227,7 +229,7 @@ def run_final_search(
             "source_difference": _source_difference(reference_src, spec.source_path.read_text(encoding="utf-8-sig")),
             "checked": 0,
         } for spec in variants}
-        task_result = {"versions": results, "profile_issues": profile_issues,
+        task_result = {"versions": results, "profile_issues": profile_issues, "task_fingerprint": fingerprint,
                        "output_scope": "objective" if kind and checker is not getattr(profile, "checker", None) else "checker"}
         output["tasks"][pid] = task_result
 
@@ -258,6 +260,10 @@ def run_final_search(
                     candidate.parent.mkdir(parents=True, exist_ok=True)
                     candidate.write_bytes(case.data)
                     result.update(status="needs_confirmation", candidate=str(candidate.resolve()), sha256=digest)
+                    result["search_candidate"] = candidate_record(
+                        fingerprint, version.version_id, case.data, candidate, family=case.family,
+                        seed=case.seed, hypothesis=case.family, verdict=version.verdict,
+                    )
                 elif version.verdict in {"COMPILE_ERROR", "LAUNCH_ERROR"}:
                     result["status"] = "environment_error"
         task_result["cases_attempted"] = case_count
