@@ -248,7 +248,7 @@ class RunnerGateTests(unittest.TestCase):
             (slow, "TLE"), (marginal, "TLE_UNCONFIRMED"),
             (expired, "SKIPPED_BUDGET"), (memory, "MLE"),
         ):
-            samples = [healthy, slow, healthy, healthy, slow, final]
+            samples = [healthy, slow, healthy, slow, healthy, final]
             with (
                 self.subTest(verdict=verdict),
                 patch("harness.runner.runner.sys.platform", "linux"),
@@ -259,6 +259,8 @@ class RunnerGateTests(unittest.TestCase):
                 self.assertEqual(bool(ev.hacked_versions), verdict == "TLE")
                 self.assertEqual(run.call_count, 6)
                 self.assertTrue(all(call.args[1] == b"same input" for call in run.call_args_list))
+                self.assertEqual([call.args[0].version_id for call in run.call_args_list],
+                                 ["99-correct", "99-1"] * 3)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux resource limits")
     def test_linux_limits_distinguish_memory_wall_and_overall_deadline(self):

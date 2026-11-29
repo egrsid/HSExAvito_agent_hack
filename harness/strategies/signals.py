@@ -12,6 +12,11 @@ _CPP_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _PY_COMMENT_RE = re.compile(r"#[^\n]*")
 _STR_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 _INT_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_.])([0-9][0-9'_]*)(?![A-Za-z0-9_.])")
+_COMPARISON_RE = re.compile(
+    r"(?:(\b\w+)\s*(<=|>=|==|!=|<|>)\s*(-?[0-9][0-9'_]*)\b|"
+    r"(?<![\w.])(-?[0-9][0-9'_]*)\s*(<=|>=|==|!=|<|>)\s*(\b[A-Za-z_]\w*))"
+    r"(?![\w.])"
+)
 _SCI_LITERAL_RE = re.compile(r"\b1e([0-9]+)\b", re.IGNORECASE)
 _CPP_ARRAY_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[([0-9'][0-9']*)\]")
 _STMT_POW10_RE = re.compile(r"10\s*\^\s*\{?\s*(\d+)\s*\}?")
@@ -119,6 +124,19 @@ def _extract_constants(clean_src: str) -> list[int]:
     return found
 
 
+def _comparison_bounds(source: str) -> dict[tuple[str, str, int], str]:
+    bounds = {}
+    for match in _COMPARISON_RE.finditer(source):
+        var, operator, literal, reverse_literal, reverse_operator, reverse_var = match.groups()
+        if reverse_var is not None:
+            var, literal = reverse_var, reverse_literal
+            operator = reverse_operator.translate(str.maketrans("<>", "><"))
+        digits = literal.replace("'", "").replace("_", "")
+        if len(digits) <= 19:
+            bounds[var, operator, int(digits)] = match[0]
+    return bounds
+
+
 def _statement_max_bound(statement: str) -> int:
     best = 0
     for match in _STMT_POW10_RE.finditer(statement):
@@ -185,7 +203,7 @@ def analyze_variant(
     statement: str = "",
 ) -> SuspectCard:
     """Compare variant against reference statically to build a compact SuspectCard."""
-    ref_lang = "py" if ("def " in reference_src or "import " in reference_src) and ";" not in reference_src else "cpp"
+    ref_lang = "cpp" if "#include" in reference_src else language
     ref_clean = _strip_comments_and_strings(reference_src, ref_lang)
     var_clean = _strip_comments_and_strings(variant_src, language)
 
@@ -195,11 +213,24 @@ def analyze_variant(
         c for c in var_consts if c not in ref_consts and c not in _TRIVIAL_INTS and c > 2
     )
 
+    ref_bounds = _comparison_bounds(ref_clean)
+    var_bounds = _comparison_bounds(var_clean)
+    changed_bounds = [(key, text) for key, text in var_bounds.items() if key not in ref_bounds][:8]
+    suspect_consts = tuple(dict.fromkeys([*(key[2] for key, _ in changed_bounds), *suspect_consts]))
+
     ref_depth = _max_loop_depth(reference_src, ref_clean, ref_lang)
     var_depth = _max_loop_depth(variant_src, var_clean, language)
 
     signals: list[StaticSignal] = []
     stmt_max = _statement_max_bound(statement)
+
+    if changed_bounds:
+        signals.append(StaticSignal(
+            "COMPARISON_BOUNDARY",
+            "medium",
+            "Variant comparisons differ from the reference: " + ", ".join(text for _, text in changed_bounds[:4]),
+            "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+        ))
 
     if language == "cpp":
         arrays = [

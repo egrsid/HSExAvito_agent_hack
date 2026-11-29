@@ -8,8 +8,10 @@ from collections.abc import Iterator
 from itertools import product, repeat
 from random import Random
 from string import ascii_lowercase
+from time import monotonic
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
+from harness.input_schema import Field, InputSchema, Repeat
 from harness.strategies.mutations import apply_mutations, tournament_scores
 from harness.strategies.signals import SuspectCard
 
@@ -79,6 +81,42 @@ def _infer_shape(sample_bytes: bytes) -> str:
         vals = [int(t) for t in rows[1]]
         if k >= 2 and vals == sorted(vals, reverse=True) and sum(vals) == k * (k - 1):
             return "tournament"
+        return "single_array"
+
+    # Multi-testcase arrays: row 0 is t >= 1, followed by t pairs of (header with n, n ints)
+    if (
+        len(rows) >= 3
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+    ):
+        t = int(rows[0][0])
+        if 1 <= t <= 50 and len(rows) == 1 + 2 * t:
+            ok_multi = True
+            for i in range(t):
+                hdr = rows[1 + 2 * i]
+                arr = rows[2 + 2 * i]
+                if not (
+                    1 <= len(hdr) <= 3
+                    and all(_INT_TOKEN_RE.match(tok) for tok in hdr)
+                    and len(arr) == int(hdr[0])
+                    and all(_INT_TOKEN_RE.match(tok) for tok in arr)
+                ):
+                    ok_multi = False
+                    break
+            if ok_multi:
+                return "multi_test_arrays"
+
+    if len(rows) == 1 and len(rows[0]) == 1 and not _INT_TOKEN_RE.match(rows[0][0]):
+        return "single_string"
+
+    if (
+        len(rows) >= 2
+        and len(rows[0]) == 1
+        and _INT_TOKEN_RE.match(rows[0][0])
+        and len(rows) == int(rows[0][0]) + 1
+        and all(len(r) == 1 and not _INT_TOKEN_RE.match(r[0]) for r in rows[1:])
+    ):
+        return "multi_test_strings"
 
     if len(rows) <= 2 and all(len(r) <= 5 and all(_INT_TOKEN_RE.match(t) for t in r) for r in rows):
         return "small_ints"
@@ -345,6 +383,205 @@ def _int_queries_cases(card: SuspectCard) -> Iterator[bytes]:
         yield (f"{count}\n" + "1\n" * count).encode("ascii")
 
 
+def _single_array_cases(seed: int = 27) -> Iterator[bytes]:
+    # Classic degenerate & boundary 1D arrays (N=0, 1, 2, 3, negatives, duplicates, bit patterns)
+    for body in (
+        "0\n",
+        "0\n\n",
+        "1\n0\n",
+        "1\n-1\n",
+        "1\n1000000000\n",
+        "2\n2 1\n",
+        "2\n1 1\n",
+        "2\n-1000000000 1000000000\n",
+        "3\n3 2 1\n",
+        "3\n1 2 3\n",
+        "3\n-5 0 -5\n",
+        "4\n4 3 2 1\n",
+        "4\n2 1 2 1\n",
+        "5\n5 4 3 2 1\n",
+        "5\n0 0 0 0 0\n",
+    ):
+        yield body.encode("ascii")
+    rng = Random(seed)
+    for n in (3, 4, 5, 6, 7, 8, 9, 15, 16, 17):
+        for lo, hi in ((-5, 5), (0, 3), (-10**9, 10**9)):
+            arr = [rng.randint(lo, hi) for _ in range(n)]
+            yield f"{n}\n{' '.join(map(str, arr))}\n".encode("ascii")
+    # Worst-case stress arrays for O(N^2) sorts/D&C and recursion depth
+    for n in (50_000, 200_000):
+        yield f"{n}\n{' '.join(map(str, range(n, 0, -1)))}\n".encode("ascii")
+        yield f"{n}\n{' '.join(map(str, range(1, n + 1)))}\n".encode("ascii")
+        yield f"{n}\n{' '.join(['1'] * n)}\n".encode("ascii")
+
+
+def _multi_test_array_cases(samples: list[bytes], seed: int = 27) -> Iterator[bytes]:
+    hdr_len = 1
+    second_vals: list[int] = []
+    if samples:
+        rows = [ln.split() for ln in samples[0].decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if len(rows) >= 3:
+            hdr_len = len(rows[1])
+            if hdr_len >= 2 and _INT_TOKEN_RE.match(rows[1][1]):
+                second_vals.append(int(rows[1][1]))
+
+    def fmt_case(arr: list[int], extra: int = 2) -> str:
+        n = len(arr)
+        hdr = str(n) if hdr_len == 1 else f"{n} {extra}"
+        return f"{hdr}\n{' '.join(map(str, arr))}"
+
+    def pack(cases: list[str]) -> bytes:
+        return (f"{len(cases)}\n" + "\n".join(cases) + "\n").encode("ascii")
+
+    # Small edge cases & multi-test state-leak cases
+    small_arrays = [
+        [0, 0],
+        [1, 1],
+        [1, 2],
+        [2, 1],
+        [0, 1],
+        [1, 0],
+        [3, 1, 2],
+        [7, 7, 7],
+        [1, 2, 4, 8],
+        [8, 4, 2, 1],
+        [0, 7, 3, 7, 0],
+        [1, 1, 2, 2, 3, 3],
+        [15, 14, 13, 12, 11],
+        [1, 3, 5, 7, 9, 11],
+    ]
+    for arr in small_arrays:
+        yield pack([fmt_case(arr, max(1, min(len(arr), 2)))])
+    # Multi-test state leak probe: 6 varied cases in one run
+    yield pack([fmt_case(a, max(1, min(len(a), 2))) for a in small_arrays[:6]])
+
+    rng = Random(seed)
+    for _ in range(16):
+        batch = []
+        for _ in range(rng.randint(2, 5)):
+            n = rng.randint(2, 12)
+            hi = rng.choice((1, 7, 31, 1000))
+            arr = [rng.randint(0, hi) for _ in range(n)]
+            extra = rng.randint(1, max(1, n))
+            batch.append(fmt_case(arr, extra))
+        yield pack(batch)
+
+    # Stress cases: strictly decreasing / increasing / equal for O(N^2) D&C & many tiny tests
+    for n in (50_000, 150_000, 200_000):
+        yield pack([fmt_case(list(range(n, 0, -1)), 2)])
+        yield pack([fmt_case(list(range(1, n + 1)), 2)])
+        yield pack([fmt_case([1] * n, 2)])
+    # Many tiny test cases kill per-test O(MAXN) array clearing
+    yield pack([fmt_case([1, 2], 1) for _ in range(10_000)])
+
+
+def _string_single_or_multi_cases(samples: list[bytes], *, is_multi: bool, seed: int = 27) -> Iterator[bytes]:
+    alphabet = "01?"
+    sample_len = 4
+    if samples:
+        rows = [ln.strip() for ln in samples[0].decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        toks = rows[1:] if is_multi and len(rows) > 1 else rows
+        chars = sorted({ch for t in toks for ch in t if not ch.isspace()})
+        if chars:
+            alphabet = "".join(chars)
+        if toks:
+            sample_len = max(1, min(20, len(toks[0])))
+
+    rng = Random(seed)
+    pool: list[str] = []
+    for ch in alphabet[:6]:
+        pool.append(ch)
+        pool.append(ch * 2)
+        pool.append(ch * sample_len)
+    for _ in range(25):
+        length = rng.choice((1, 2, 3, sample_len))
+        pool.append("".join(rng.choice(alphabet) for _ in range(length)))
+
+    if is_multi:
+        for s in pool[:15]:
+            yield f"1\n{s}\n".encode("utf-8")
+        yield (f"{len(pool)}\n" + "\n".join(pool) + "\n").encode("utf-8")
+    else:
+        for s in pool:
+            yield f"{s}\n".encode("utf-8")
+
+
+def _schema_cases(schema: InputSchema, constants: tuple[int, ...], *, seed: int, scalar_rows: bool) -> Iterator[bytes]:
+    """Build small records recursively, using declared bounds for counters and their dependents."""
+    rng = Random(seed)
+    probes = tuple(dict.fromkeys(edge + delta for edge in constants[:8] for delta in (-1, 0, 1)))
+    patterns = ("low", "zero", "high", "alternate", "ascending", "descending", *probes, "random")
+
+    def build(fields: tuple[Field | Repeat, ...], parent: dict[str, int], position: int) -> list[list[bytes]]:
+        nonlocal records_left, ordinal
+        if records_left <= 0:
+            raise ValueError("Small record limit")
+        records_left -= 1
+        counts = {item.count for item in fields if isinstance(item, Repeat)}
+        values = parent.copy()
+        rows: list[list[bytes]] = []
+        row: list[bytes] = []
+        for item in fields:
+            if isinstance(item, Repeat):
+                if row:
+                    rows.append(row)
+                    row = []
+                records = []
+                for index in range(values[item.count]):
+                    ordinal += 1
+                    records.extend(build(item.fields, values, index))
+                if len(item.fields) == 1 and isinstance(item.fields[0], Field) and not scalar_rows:
+                    rows.append([token for record in records for token in record])
+                else:
+                    rows.extend(records)
+                continue
+
+            if item.choices:
+                index = (ordinal + shape) % len(item.choices)
+                row.append(item.choices[index])
+                continue
+
+            lower = values[item.lower] if isinstance(item.lower, str) else item.lower
+            upper = values[item.upper] if isinstance(item.upper, str) else item.upper
+            if item.name in counts:
+                lo, hi = max(0, lower or 0), min(8, upper if upper is not None else 8)
+                if lo > hi:
+                    raise ValueError("Counter does not allow small records")
+                value = min(lo + (shape + position) % 4, hi)
+            else:
+                lo = lower if lower is not None else min(-2, upper if upper is not None else -2)
+                hi = upper if upper is not None else max(2, lo)
+                if lo > hi:
+                    raise ValueError("Unsatisfiable dependent bounds")
+                if isinstance(pattern, int):
+                    value = pattern
+                elif pattern == "random":
+                    value = rng.randint(lo, hi)
+                else:
+                    value = {
+                        "low": lo, "zero": 0, "high": hi, "alternate": (lo, hi)[position % 2],
+                        "ascending": lo + ordinal, "descending": hi - ordinal,
+                    }[pattern]
+                value = min(hi, max(lo, value))
+            values[item.name] = value
+            row.append(str(value).encode("ascii"))
+        if row:
+            rows.append(row)
+        return rows
+
+    for pattern_index, pattern in enumerate((*patterns, "random", "random", "random")):
+        for offset in range(4):
+            shape = (offset + (pattern_index if pattern == "random" else 0)) % 4
+            records_left, ordinal = 64, 0
+            try:
+                rows = build(schema.fields, {}, 0)
+                data = b"\n".join(b" ".join(row) for row in rows) + b"\n"
+                schema.validate(data)
+            except ValueError:
+                continue
+            yield data
+
+
 def generate_universal_cases(
     statement_text: str,
     cards: list[SuspectCard],
@@ -352,6 +589,10 @@ def generate_universal_cases(
     *,
     max_input_bytes: int,
     max_cases: int = 260,
+    validate_batch_fn=None,
+    schema: InputSchema | None = None,
+    seed: int = 27,
+    deadline: float | None = None,
 ) -> Iterator[bytes]:
     """Yield deduplicated, validated 0-token candidates driven by sample shape & static signals."""
     from harness.task_profile import extract_samples
@@ -372,6 +613,19 @@ def generate_universal_cases(
 
     streams: list[Iterator[bytes]] = []
     shapes = {_infer_shape(s) for s in samples}
+    if schema is not None:
+        streams.append(_schema_cases(
+            schema, combined_card.suspect_constants, seed=seed,
+            scalar_rows=bool(shapes & {"int_queries", "string_list", "multi_test_strings"}),
+        ))
+    if "single_array" in shapes:
+        streams.append(_single_array_cases(seed))
+    if "multi_test_arrays" in shapes:
+        streams.append(_multi_test_array_cases(samples, seed))
+    if "single_string" in shapes:
+        streams.append(_string_single_or_multi_cases(samples, is_multi=False, seed=seed))
+    if "multi_test_strings" in shapes:
+        streams.append(_string_single_or_multi_cases(samples, is_multi=True, seed=seed))
     if "small_ints" in shapes:
         streams.append(_small_int_cases(samples, combined_card))
     if "knapsack" in shapes:
@@ -392,19 +646,43 @@ def generate_universal_cases(
         streams.append(_int_queries_cases(combined_card))
     streams.append(_sample_constant_probes(samples, combined_card))
 
-    seen_hashes: set[str] = set()
-    emitted = 0
-    for stream in streams:
-        for data in stream:
-            if emitted >= max_cases:
-                return
-            digest = hashlib.sha256(data).hexdigest()
-            if digest in seen_hashes:
+    def raw_candidates() -> Iterator[bytes]:
+        seen_hashes: set[bytes] = set()
+        for stream in streams:
+            for data in stream:
+                if len(seen_hashes) >= max_cases * 3 or (deadline is not None and monotonic() >= deadline):
+                    return
+                if len(data) > max_input_bytes or not data.strip():
+                    continue
+                digest = hashlib.sha256(data).digest()
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
+                    yield data
+
+    def valid_candidates() -> Iterator[bytes]:
+        for data in raw_candidates():
+            if validate_batch_fn is not None:
+                yield data
                 continue
-            seen_hashes.add(digest)
             try:
                 validate_candidate(data, validate=validate_fn, max_input_bytes=max_input_bytes)
             except (InputBudgetExceeded, ValueError):
                 continue
-            emitted += 1
             yield data
+
+    if max_cases <= 0:
+        return
+    from itertools import islice
+
+    candidates = valid_candidates()
+    if validate_batch_fn is None:
+        yield from islice(candidates, max_cases)
+        return
+    emitted = 0
+    while chunk := list(islice(candidates, min(16, max_cases - emitted))):
+        if deadline is not None and monotonic() >= deadline:
+            return
+        for data, err in zip(chunk, validate_batch_fn(chunk)):
+            if err is None:
+                emitted += 1
+                yield data

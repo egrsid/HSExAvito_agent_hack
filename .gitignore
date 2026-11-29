@@ -1,6 +1,8 @@
 .vscode/
 .idea/
 problems/
+problems_dev/
+problems_final/
 hackaton_info/
 work/
 .env

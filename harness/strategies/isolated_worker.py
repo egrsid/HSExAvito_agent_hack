@@ -14,6 +14,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from harness.run_budget import remaining
+
 if os.name == "posix":
     import resource
 
@@ -54,18 +56,41 @@ payload = req["payload"]
 ns = {}
 try:
     exec(compile(source, "<generated>", "exec"), ns, ns)
-    fn = ns[entrypoint]
+    fn_name = "validate_input" if entrypoint == "validate_batch" else entrypoint
+    fn = ns[fn_name]
     if entrypoint == "validate_input":
-        fn(payload["input"])
-        val = {"valid": True}
+        try:
+            result = fn(payload["input"])
+        except (ValueError, AssertionError) as exc:
+            val = {"valid": False, "reason": str(exc) or type(exc).__name__}
+        else:
+            if result is not None and type(result) is not bool:
+                raise TypeError("validate_input must return None or bool")
+            val = {"valid": result is not False}
+    elif entrypoint == "validate_batch":
+        # Reuse user-defined validate_input across a whole batch in a single subprocess spawn.
+        results = []
+        for item in payload["inputs"]:
+            try:
+                result = fn(item)
+            except (ValueError, AssertionError) as exc:
+                results.append({"valid": False, "reason": str(exc) or type(exc).__name__})
+            else:
+                if result is not None and type(result) is not bool:
+                    results.append({"valid": False, "reason": "validate_input must return None or bool"})
+                else:
+                    results.append({"valid": result is not False, "reason": ""})
+        val = {"results": results}
     elif entrypoint == "check_output":
         res = fn(payload["input"], payload["expected"], payload["candidate"])
         if isinstance(res, dict):
             val = res
-        elif isinstance(res, tuple) and len(res) >= 2:
-            val = {"ok": bool(res[0]), "reason": str(res[1])}
+        elif isinstance(res, tuple) and len(res) == 2 and type(res[0]) is bool:
+            val = {"ok": res[0], "reason": str(res[1])}
+        elif type(res) is bool:
+            val = {"ok": res, "reason": ""}
         else:
-            val = {"ok": bool(res), "reason": ""}
+            raise TypeError("check_output must return a bool or (bool, reason)")
     elif entrypoint == "generate":
         import random
         rng = random.Random(int(payload.get("seed", 27)))
@@ -89,7 +114,7 @@ except Exception as exc:
 @dataclass(frozen=True)
 class GeneratedProgram:
     source: str
-    entrypoint: Literal["generate", "validate_input", "check_output"]
+    entrypoint: Literal["generate", "validate_input", "validate_batch", "check_output"]
 
 
 def validate_program_ast(program: GeneratedProgram) -> None:
@@ -99,9 +124,10 @@ def validate_program_ast(program: GeneratedProgram) -> None:
     except SyntaxError as exc:
         raise ValueError(f"Generated code syntax error: {exc}") from exc
 
+    expected_fn = "validate_input" if program.entrypoint == "validate_batch" else program.entrypoint
     has_entrypoint = False
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == program.entrypoint:
+        if isinstance(node, ast.FunctionDef) and node.name == expected_fn:
             has_entrypoint = True
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -137,6 +163,9 @@ class IsolatedWorker:
         timeout_s: float = 2.0,
         max_output_bytes: int = 4_000_000,
     ) -> dict[str, Any]:
+        timeout_s = remaining(timeout_s)
+        if timeout_s <= 0:
+            return {"ok": False, "error": "round deadline exceeded before worker startup"}
         try:
             validate_program_ast(program)
         except ValueError as exc:
@@ -193,7 +222,7 @@ class IsolatedWorker:
                 except ProcessLookupError:
                     pass
 
-            timer = threading.Timer(max(0.05, timeout_s), kill_group)
+            timer = threading.Timer(remaining(timeout_s), kill_group)
             timer.daemon = True
             timer.start()
             try:

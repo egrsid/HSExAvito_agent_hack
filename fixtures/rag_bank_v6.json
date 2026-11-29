@@ -1,0 +1,902 @@
+{
+  "schema_version": 1,
+  "bank_version": "v6-rag-ad069fd63518",
+  "created_from": [
+    "problems_dev"
+  ],
+  "excluded_statement_sha256": [
+    "093debda9e8b933874e55b2e58cc29ae98e16a9d2d29a1dfc2d088add60d03ba",
+    "0fc9333e4ad9140e4b3af9d1ccdd3a1f013993e264f53b8f929dd1cbd6463353",
+    "49d9a501086fda5a58434cbcdf000dd63706af1fba155a0eba836d10417358b2",
+    "5ac39081bc12fc3c40a35b4eb548f675302ce313f7e6140e65b707fd9ae8e771",
+    "76d81ab7c3b0ebf75877586201e269183370b10fa18920ca2a4d46d9563cce3d",
+    "78601a05ceebd0b3f4e726495fa87b4c447831d6805db0ec424a9e7eb1985409",
+    "7d9b97f2fe29c6a444e9a7006b1e54f294e68fa9d6783c73ac938b0c7120763f",
+    "85ade94d5fcb9872c113e582de552ab625be59924e664f7725310556a6c3d54e",
+    "8b0c8ca6e10ded6961cfd2687ba9208fd0377e9c89f75c10bdad0027c71247d4",
+    "9e533fed51f122f5f2b3ff9fa59e83b58198023fe4b443fdc7b4ffa8f068b5b5",
+    "9e58b5450992eb0a2de8e915be52356172d616a7cfb32dd680dc2594599e4949",
+    "a29b1301c924789b93ee83d76273492b2444365aa9c01b39ed4ed8a14d6d3909",
+    "acd20c3f333873fddae98913149528190e039a9bf8f4ebb2bd016bbeb5965010",
+    "bf0c09c19d3f3eda124fc14b49e3191b076531b1408e9e649e3b8382ce164c73",
+    "fe3d4ffbb17c234ceab8c8797953fe074905b41553d463b0707944b02073e2fd"
+  ],
+  "card_count": 18,
+  "cards": [
+    {
+      "card_id": "card-044f19607cb7",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "SUSPECT_CONSTANTS: Variant contains constants absent in reference: (10000,); variant constants: 10000",
+      "diff_keywords": [
+        "map",
+        "int",
+        "op:>",
+        "return",
+        "set",
+        "op:==",
+        "op:>=",
+        "max",
+        "for",
+        "op:!=",
+        "continue",
+        "pop",
+        "list"
+      ],
+      "hypothesis": "Probe C-1, C, C+1 around each suspect threshold",
+      "family": "string-suspect_constants-wa",
+      "construction": "Construct minimal string boundary case (1 lines, 10 B) targeting edge values (size=small, n=2).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "1",
+        "version_id": "1-4",
+        "statement_sha256": "a29657f6dacb5d3a33e0d3cdc45bf3ebd2ea1e4c17375d4288c34a0f0afc50cb",
+        "input_sha256": "f689da2d4aa5cb910452bb14b178ca4473a49cf128975d066e9291d2f1bbc719",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-0cd7155598f1",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "INT32_OVERFLOW"
+      ],
+      "diff_signal": "INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "int",
+        "long",
+        "gcd",
+        "op:==",
+        "return",
+        "op:>>",
+        "min",
+        "max",
+        "while",
+        "op:<<",
+        "break"
+      ],
+      "hypothesis": "Test values around sqrt(2^31-1)=46341..50001 and 10^9 products/sums",
+      "family": "string-int32_overflow-wa",
+      "construction": "Construct minimal string boundary case (1 lines, 2 B) targeting edge values (size=small, n=2).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "2",
+        "version_id": "2-1",
+        "statement_sha256": "0b6786afc24eba52caaf4cb1970e7133ef9731e1a25ed6a134c376ea7669a72a",
+        "input_sha256": "53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3",
+        "input_bytes": 2,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 4 to 2 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-0dc62a0e6ea4",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "sorting"
+      ],
+      "signal_codes": [],
+      "diff_signal": "diff tokens: for, map, int, op:>, append, op:==",
+      "diff_keywords": [
+        "for",
+        "map",
+        "int",
+        "op:>",
+        "append",
+        "op:==",
+        "sort"
+      ],
+      "hypothesis": "Variant diverges from reference on string boundary (Reproduced WA; shortened from 10 to 10 bytes).",
+      "family": "string-logic_diff-wa",
+      "construction": "Construct minimal string boundary case (2 lines, 10 B) targeting edge values (size=small, zero_boundary, n=1).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "zero_boundary",
+        "n=1"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "5",
+        "version_id": "5-1",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "548568a2c51b328dea2172ecb7a648556508efc3723cfc34877aee4c6b38dad4",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 4,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-1ff46b632b0a",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_BIGINT_STR_DIGITS",
+        "FLOAT_IN_INTEGER_TASK",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: 1==0, num>0; PYTHON_BIGINT_STR_DIGITS: Reference lifts Python int->str digit limit (4300), variant does not; variant constants: 0",
+      "diff_keywords": [
+        "int",
+        "for",
+        "append",
+        "op:<=",
+        "while",
+        "op:==",
+        "break",
+        "op:>=",
+        "sqrt",
+        "op:>"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "intervals-comparison_boundary-wa",
+      "construction": "Construct minimal intervals boundary case (2 lines, 21 B) targeting edge values (size=small, n=1).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=1"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "9",
+        "version_id": "9-1",
+        "statement_sha256": "23b1a75f01a5f5d825094d316bcd6d153cf7d2675167880ecc35a391520c9eb7",
+        "input_sha256": "51a0cf91653f664de206ba0171e049324a6de9eb12e4789e6158efe432364fbc",
+        "input_bytes": 21,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 21 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-22a10191b7a0",
+      "input_shape": "intervals",
+      "structure_tags": [
+        "intervals"
+      ],
+      "signal_codes": [
+        "PYTHON_BIGINT_STR_DIGITS",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "PYTHON_BIGINT_STR_DIGITS: Reference lifts Python int->str digit limit (4300), variant does not; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (1000000009, 1000000007, 10000, 100); variant constants: ",
+      "diff_keywords": [
+        "int",
+        "for",
+        "append",
+        "op:<=",
+        "while",
+        "op:==",
+        "break",
+        "op:>="
+      ],
+      "hypothesis": "Test integer with >= 4500 digits (up to 5000)",
+      "family": "intervals-python_bigint_str_digits-wa",
+      "construction": "Construct minimal intervals boundary case (2 lines, 22 B) targeting edge values (size=small, n=1).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=1"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "9",
+        "version_id": "9-4",
+        "statement_sha256": "23b1a75f01a5f5d825094d316bcd6d153cf7d2675167880ecc35a391520c9eb7",
+        "input_sha256": "b8705949c8320b7cd3fc54c6502ed8aa520138d835b0cd3c6be3df41d3551dab",
+        "input_bytes": 22,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 22 bytes",
+        "confirm_attempts": 8,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-4ba681a7fa4b",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: i > 0; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (0, 100); variant constants: 0, 100",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "dp",
+        "for",
+        "op:!=",
+        "op:<",
+        "max",
+        "op:>",
+        "op:<="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "string-comparison_boundary-wa",
+      "construction": "Construct minimal string boundary case (3 lines, 8 B) targeting edge values (size=small, n=1).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=1"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "4",
+        "version_id": "4-4",
+        "statement_sha256": "4516173f6115730d9943110547894b76ed39b67169a07d46e36704842a328f11",
+        "input_sha256": "b3298da140cc4853d0b8a5df7b290ff7bd07a12b7a3ead7f6c0afd2eb5a30540",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 8 to 8 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-64dc09e7bd33",
+      "input_shape": "grid",
+      "structure_tags": [
+        "grid",
+        "sorting"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "UNSIGNED_UNDERFLOW",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: i >= 0; UNSIGNED_UNDERFLOW: Unsigned/size_t subtraction or decrement may wrap around; variant constants: 0",
+      "diff_keywords": [
+        "int",
+        "list",
+        "map",
+        "for",
+        "append",
+        "sorted",
+        "op:>",
+        "continue",
+        "op:==",
+        "op:<",
+        "vector",
+        "op:<<",
+        "op:>>",
+        "return",
+        "op:>=",
+        "op:!=",
+        "sort"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "grid-comparison_boundary-wa",
+      "construction": "Construct minimal grid boundary case (2 lines, 8 B) targeting edge values (size=small, zero_boundary).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small",
+        "zero_boundary"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "7",
+        "version_id": "7-1",
+        "statement_sha256": "407c28e1120bdf51209fc2ed821aa1c3a0a5f3458999b40de63bb82b40133cfb",
+        "input_sha256": "921fe4064850b87addb5d6e80fcc2145794262ccefdf2016c62a25474f8a68f8",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 8 to 8 bytes",
+        "confirm_attempts": 4,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-755dc3379d6e",
+      "input_shape": "graph",
+      "structure_tags": [
+        "graph"
+      ],
+      "signal_codes": [
+        "INT32_OVERFLOW"
+      ],
+      "diff_signal": "INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "deque",
+        "inf",
+        "int",
+        "op:>>",
+        "vector",
+        "for",
+        "push_back",
+        "queue",
+        "bfs",
+        "op:==",
+        "pop",
+        "while",
+        "return",
+        "op:!=",
+        "op:<<",
+        "op:<="
+      ],
+      "hypothesis": "Test values around sqrt(2^31-1)=46341..50001 and 10^9 products/sums",
+      "family": "graph-int32_overflow-wa",
+      "construction": "Construct minimal graph boundary case (4 lines, 16 B) targeting edge values (size=small).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "8",
+        "version_id": "8-1",
+        "statement_sha256": "5945485e9df3258d5c97aef9327a3e80060e313297b5d578c28e34a42d198296",
+        "input_sha256": "f7537f6f8868f95d58206f4a874d691ffc942c3376620be11531ddbb79d10b12",
+        "input_bytes": 16,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 16 to 16 bytes",
+        "confirm_attempts": 6,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-75c5ae121394",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_SLOW_IO",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: time != 0, tek_time != 0; PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; variant constants: 0, 1000000000000000000",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "dict",
+        "min",
+        "sort",
+        "op:!=",
+        "op:>=",
+        "op:=="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "string-comparison_boundary-wa",
+      "construction": "Construct minimal string boundary case (2 lines, 69 B) targeting edge values (size=medium, negative_values).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=medium",
+        "negative_values"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "6",
+        "version_id": "6-1",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "1074c536278069550575c99ac6e7ecda600cfabe3d79a8d0b77cf5bad0a35d00",
+        "input_bytes": 69,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 70 to 69 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-7e75f0491a3a",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: m == 1; SUSPECT_CONSTANTS: Variant contains constants absent in reference: (1,); variant constants: 1",
+      "diff_keywords": [
+        "map",
+        "int",
+        "op:>",
+        "return",
+        "set",
+        "op:==",
+        "op:>=",
+        "max",
+        "for",
+        "op:!=",
+        "continue",
+        "pop"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "string-comparison_boundary-wa",
+      "construction": "Construct minimal string boundary case (1 lines, 10 B) targeting edge values (size=small, n=2).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "1",
+        "version_id": "1-1",
+        "statement_sha256": "a29657f6dacb5d3a33e0d3cdc45bf3ebd2ea1e4c17375d4288c34a0f0afc50cb",
+        "input_sha256": "f689da2d4aa5cb910452bb14b178ca4473a49cf128975d066e9291d2f1bbc719",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 10 to 10 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-80bd6bbd2567",
+      "input_shape": "geometry",
+      "structure_tags": [
+        "geometry",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "INT32_OVERFLOW",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: 2 == 1; INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers; variant constants: 1",
+      "diff_keywords": [
+        "int",
+        "long",
+        "op:>>",
+        "op:<",
+        "op:>",
+        "vector",
+        "for",
+        "return",
+        "op:==",
+        "op:<<",
+        "op:<=",
+        "op:!=",
+        "min",
+        "max"
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "geometry-comparison_boundary-wa",
+      "construction": "Construct minimal geometry boundary case (2 lines, 10 B) targeting edge values (size=small).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "10",
+        "version_id": "10-3",
+        "statement_sha256": "92b77944172a90c6df1f66d722d87701148ce5be2aa2547ba0c1c0837d3eb317",
+        "input_sha256": "1c39313788c5f1c1519a968452fbc7e687d927a60c70787f2e5598fabfec18c1",
+        "input_bytes": 10,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 22 to 10 bytes",
+        "confirm_attempts": 11,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-9f305bab6d81",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "PYTHON_SLOW_IO",
+        "HIGHER_LOOP_DEPTH"
+      ],
+      "diff_signal": "PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; HIGHER_LOOP_DEPTH: Variant loop nesting depth (2) exceeds reference (1)",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "break",
+        "sorted",
+        "dp",
+        "op:>=",
+        "continue",
+        "min"
+      ],
+      "hypothesis": "Scale query/line count to maximum valid input size for TLE",
+      "family": "string-python_slow_io-wa",
+      "construction": "Construct minimal string boundary case (2 lines, 69 B) targeting edge values (size=medium, negative_values).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=medium",
+        "negative_values"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "6",
+        "version_id": "6-2",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "1074c536278069550575c99ac6e7ecda600cfabe3d79a8d0b77cf5bad0a35d00",
+        "input_bytes": 69,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 70 to 69 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-c081d1279e65",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "array",
+        "sorting"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "INT32_OVERFLOW",
+        "UNSIGNED_UNDERFLOW",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: mn_ind == -1, 1 < dist, 1 >= 1; INT32_OVERFLOW: Variant uses 32-bit int while reference uses 64-bit integers; variant constants: -1, 1, 239, 99999999, 1",
+      "diff_keywords": [
+        "stack",
+        "op:<",
+        "op:>",
+        "set",
+        "map",
+        "queue",
+        "deque",
+        "unordered_map",
+        "return",
+        "long",
+        "double",
+        "int",
+        "vector",
+        "for",
+        "op:<=",
+        "push_back",
+        "op:>>",
+        "dijkstra",
+        "op:==",
+        "break",
+        "insert",
+        "while",
+        "op:<<",
+        "op:!="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "string-comparison_boundary-wa",
+      "construction": "Construct minimal string boundary case (11 lines, 56 B) targeting edge values (size=small).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "3",
+        "version_id": "3-1",
+        "statement_sha256": "fc74c187321bb4ebe91324e5f650bf33ccdbec73249db4f8e274c69e5d916396",
+        "input_sha256": "23eb31c180168095a0d6c8e2663086f0afcc12ff8816d8a0aa6a8b21b74136ff",
+        "input_bytes": 56,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 56 to 56 bytes",
+        "confirm_attempts": 3,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-c5f270bd94e5",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [],
+      "diff_signal": "diff tokens: list, map, int, for, op:!=, op:<",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "op:!=",
+        "op:<",
+        "max",
+        "op:<=",
+        "op:==",
+        "op:>"
+      ],
+      "hypothesis": "Variant diverges from reference on string boundary (Reproduced WA; shortened from 12 to 12 bytes).",
+      "family": "string-logic_diff-wa",
+      "construction": "Construct minimal string boundary case (3 lines, 12 B) targeting edge values (size=small, n=2).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "4",
+        "version_id": "4-1",
+        "statement_sha256": "4516173f6115730d9943110547894b76ed39b67169a07d46e36704842a328f11",
+        "input_sha256": "d0b36f686cf47145c84c6f2ff2cb4d39e16fef1f034a817bb732333a64d320ea",
+        "input_bytes": 12,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 12 to 12 bytes",
+        "confirm_attempts": 5,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-d9a2eeb7341e",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "sorting"
+      ],
+      "signal_codes": [
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "SUSPECT_CONSTANTS: Variant contains constants absent in reference: (23,); variant constants: 23",
+      "diff_keywords": [
+        "for",
+        "map",
+        "int",
+        "op:>",
+        "append",
+        "op:<",
+        "sort",
+        "op:=="
+      ],
+      "hypothesis": "Probe C-1, C, C+1 around each suspect threshold",
+      "family": "string-suspect_constants-wa",
+      "construction": "Construct minimal string boundary case (3 lines, 19 B) targeting edge values (size=small, zero_boundary, n=2).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "zero_boundary",
+        "n=2"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "5",
+        "version_id": "5-5",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "e5f3d8d571673b4cd25bcc428d9d569aa0a0f2573728cbad0e29d7764e595a75",
+        "input_bytes": 19,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 19 to 19 bytes",
+        "confirm_attempts": 7,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-dcf422003ddd",
+      "input_shape": "string",
+      "structure_tags": [
+        "string",
+        "sorting"
+      ],
+      "signal_codes": [
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "HIGHER_LOOP_DEPTH: Variant loop nesting depth (2) exceeds reference (1); SUSPECT_CONSTANTS: Variant contains constants absent in reference: (24,); variant constants: 24",
+      "diff_keywords": [
+        "max",
+        "min",
+        "op:>",
+        "op:==",
+        "return",
+        "for",
+        "map",
+        "int",
+        "append",
+        "op:!=",
+        "op:<",
+        "sort",
+        "sorted"
+      ],
+      "hypothesis": "Scale input N/length toward statement max to expose TLE",
+      "family": "string-higher_loop_depth-wa",
+      "construction": "Construct minimal string boundary case (4 lines, 28 B) targeting edge values (size=small, zero_boundary).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=small",
+        "zero_boundary"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "5",
+        "version_id": "5-4",
+        "statement_sha256": "1d4ea6ac4bd0dd10ae12e80413e56e6a79421ff725bb7316502305412915e81c",
+        "input_sha256": "3e5959ff7dfb5dafea11d17bf622451631217fdbe06d9c9b8caef201bcf42078",
+        "input_bytes": 28,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 28 to 28 bytes",
+        "confirm_attempts": 8,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-e39c6713f798",
+      "input_shape": "geometry",
+      "structure_tags": [
+        "geometry",
+        "number_theory"
+      ],
+      "signal_codes": [
+        "FLOAT_IN_INTEGER_TASK"
+      ],
+      "diff_signal": "FLOAT_IN_INTEGER_TASK: Variant introduces floating-point arithmetic in an integer reference problem",
+      "diff_keywords": [
+        "op:<",
+        "op:>",
+        "unordered_map",
+        "long",
+        "int",
+        "op:>>",
+        "vector",
+        "for",
+        "return",
+        "op:==",
+        "op:<<",
+        "double",
+        "op:<=",
+        "op:!=",
+        "op:>=",
+        "min",
+        "max",
+        "push_back",
+        "break"
+      ],
+      "hypothesis": "Probe IEEE-754 reciprocals (e.g. 49, 29, 7) and precision loss on large integers",
+      "family": "geometry-float_in_integer_task-wa",
+      "construction": "Construct minimal geometry boundary case (2 lines, 8 B) targeting edge values (size=small, zero_boundary).",
+      "verdict": "WA",
+      "language": "cpp",
+      "parameters": [
+        "size=small",
+        "zero_boundary"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "10",
+        "version_id": "10-2",
+        "statement_sha256": "92b77944172a90c6df1f66d722d87701148ce5be2aa2547ba0c1c0837d3eb317",
+        "input_sha256": "058d6c748569f0a56f1bf95ed47ea3337397535793cf906e9c503a658212fc30",
+        "input_bytes": 8,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 23 to 8 bytes",
+        "confirm_attempts": 11,
+        "reverified": true
+      }
+    },
+    {
+      "card_id": "card-e7590c249d34",
+      "input_shape": "string",
+      "structure_tags": [
+        "string"
+      ],
+      "signal_codes": [
+        "COMPARISON_BOUNDARY",
+        "PYTHON_SLOW_IO",
+        "FLOAT_IN_INTEGER_TASK",
+        "HIGHER_LOOP_DEPTH",
+        "SUSPECT_CONSTANTS"
+      ],
+      "diff_signal": "COMPARISON_BOUNDARY: Variant comparisons differ from the reference: ost == 0; PYTHON_SLOW_IO: Variant uses input() in loop while reference uses sys.stdin; variant constants: 0",
+      "diff_keywords": [
+        "list",
+        "map",
+        "int",
+        "for",
+        "max",
+        "op:<",
+        "op:<<",
+        "op:<=",
+        "break",
+        "float",
+        "inf",
+        "op:=="
+      ],
+      "hypothesis": "Try equal to each threshold and one legal value on either side; preserve dependent counts",
+      "family": "string-comparison_boundary-wa",
+      "construction": "Construct minimal string boundary case (2 lines, 67 B) targeting edge values (size=medium).",
+      "verdict": "WA",
+      "language": "py",
+      "parameters": [
+        "size=medium"
+      ],
+      "verification": {
+        "source_dataset": "problems_dev",
+        "problem_id": "6",
+        "version_id": "6-5",
+        "statement_sha256": "839bacea006efc303b4ebca9d9c09fa57e57d9182bd83e59a9a0c4894fdb5142",
+        "input_sha256": "c7172524fe0fc48d61c3b075be5d69bcf6eee30e15a50341745371a7081aaaa2",
+        "input_bytes": 67,
+        "confirmed_verdict": "WA",
+        "confirm_reason": "Reproduced WA; shortened from 68 to 67 bytes",
+        "confirm_attempts": 9,
+        "reverified": true
+      }
+    }
+  ]
+}
