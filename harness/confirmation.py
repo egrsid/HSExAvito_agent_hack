@@ -64,12 +64,13 @@ def confirm_counterexample(
         return Confirmation(None, issue)
 
     attempts = 0
+    evidence = ""
 
     def expired() -> bool:
         return deadline is not None and monotonic() >= deadline
 
     def verify(candidate: bytes) -> str | None:
-        nonlocal attempts
+        nonlocal attempts, evidence
         if expired():
             return "Confirmation deadline exceeded"
         attempts += 1
@@ -91,13 +92,14 @@ def confirm_counterexample(
             return f"Version {version_id} was not evaluated"
         if observed.verdict != verdict or not observed.is_hack:
             return f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}"
+        evidence = observed.reason
         return profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
 
     failure = verify(data)
     if failure is not None:
         return Confirmation(None, failure, attempts)
     if verdict == "TLE":
-        return Confirmation(data, "Reproduced calibrated TLE", attempts)
+        return Confirmation(data, f"Reproduced calibrated TLE: {evidence}", attempts)
     failure = verify(data)
     if failure is not None:
         return Confirmation(None, failure, attempts)

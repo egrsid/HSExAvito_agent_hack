@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Unified autonomous v3 entrypoint for online, unseen, and final task directories."""
+"""Run the contest harness or replay a locally confirmed candidate."""
 
 from __future__ import annotations
 
 import argparse
 import json
+from math import isfinite
 from pathlib import Path
 
+from harness.replay import replay_candidate
 from harness.report import run_autonomous_pipeline
 
 
@@ -14,7 +16,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run autonomous multi-phase counterexample search on any task directory.",
     )
-    parser.add_argument("problems", type=Path, help="Path to a task folder or root of task folders")
+    parser.add_argument("problems", nargs="?", type=Path, help="Path to a task folder or root of task folders")
+    parser.add_argument("--replay", type=Path, help="Confirm an input again from its replay manifest")
+    parser.add_argument("--compiler", "--cxx", help="Explicit C++ compiler executable")
     parser.add_argument("--work", type=Path, default=Path("work/agent-v3"), help="Working directory for cache/journal/report.json")
     parser.add_argument("--seconds", type=float, default=180.0, help="Overall wall-clock time budget in seconds")
     parser.add_argument("--token-budget", type=int, default=100_000, help="Total LLM token cap (0 for zero-LLM local mode)")
@@ -27,10 +31,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.seconds <= 0:
-        raise SystemExit("--seconds must be positive")
+    if not isfinite(args.seconds) or args.seconds <= 0:
+        raise SystemExit("--seconds must be finite and positive")
     if args.token_budget < 0:
         raise SystemExit("--token-budget must be non-negative")
+    if args.replay:
+        if args.problems is not None:
+            raise SystemExit("Use either a problems path or --replay")
+        try:
+            replay = replay_candidate(args.replay, args.seconds)
+        except (KeyError, OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(replay.reason)
+        return 0 if replay.data is not None else 1
+    if args.problems is None:
+        raise SystemExit("Specify a problems path or --replay")
 
     report = run_autonomous_pipeline(
         args.problems,
@@ -41,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         max_fuzzer_cases=args.max_fuzzer_cases,
         max_synth_iters=args.max_synth_iters,
+        compiler=args.compiler,
     )
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     return 0 if report["summary"]["hacked_total"] > 0 else 1

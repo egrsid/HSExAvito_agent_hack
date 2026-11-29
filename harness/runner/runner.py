@@ -136,14 +136,15 @@ def _calibrate_tle(
         candidate.status == "TLE" and eligible_result(
             candidate.status, reference_cpu=reference.cpu_time_s,
             candidate_cpu=candidate.cpu_time_s, cpu_limit=cpu_limit,
-            wall_timeout_seconds=candidate.wall_timeout_seconds,
+            # Wall time may include CPU contention. Only CPU margin supports a confirmed verdict.
+            wall_timeout_seconds=None,
         )
         for reference, candidate in zip(reference_runs, candidate_runs)
     )
     if not confirmed:
-        return "TLE_UNCONFIRMED", "Three resource measurements did not consistently meet the TLE margin", False
-    times = ", ".join(f"{run.cpu_time_s:.4f}s" for run in candidate_runs)
-    return "TLE", f"Three calibrated TLE runs (candidate CPU: {times})", True
+        return "TLE_UNCONFIRMED", "Three resource measurements did not consistently meet the CPU margin", False
+    times = ", ".join(f"{r.cpu_time_s:.4f}s/{v.cpu_time_s:.4f}s" for r, v in zip(reference_runs, candidate_runs))
+    return "TLE", f"Three calibrated TLE runs (reference/candidate CPU: {times})", True
 
 
 class ProblemRunner:
@@ -276,6 +277,7 @@ class ProblemRunner:
         *,
         validate: Callable[[bytes], None] | None = None,
         deadline: float | None = None,
+        calibrate_tle: bool = True,
     ) -> BatchEvaluation:
         """Validate contest/profile input, then evaluate with the supplied or v1 checker."""
         pid = str(problem_id).strip()
@@ -328,7 +330,6 @@ class ProblemRunner:
                 ref_eval = _version_evaluation(ref_spec, ref_run, verdict="CHECKER_ERROR", reason=control.reason)
 
         version_evals: list[VersionEvaluation] = []
-        reference_runs = [ref_run]
         if ref_eval.verdict == "OK":
             for spec in selected:
                 candidate = run(spec)
@@ -339,13 +340,14 @@ class ProblemRunner:
                         is_hack=result.verdict == "WA",
                         is_tier1_objective=bool(result.details.get("tier1_objective")),
                     )
-                elif candidate.status == "TLE" and (
+                elif candidate.status == "TLE" and calibrate_tle and (
                     sys.platform.startswith("linux") or sys.platform == "darwin"
                 ):
-                    # Two further runs on identical input, with paired reference measurements.
-                    if len(reference_runs) == 1:
-                        reference_runs.extend(run(ref_spec) for _ in range(2))
-                    candidate_runs = [candidate, run(spec), run(spec)]
+                    # Re-run the reference immediately before each repeated candidate run.
+                    reference_runs, candidate_runs = [ref_run], [candidate]
+                    for _ in range(2):
+                        reference_runs.append(run(ref_spec))
+                        candidate_runs.append(run(spec))
                     verdict, reason, confirmed = _calibrate_tle(
                         reference_runs, candidate_runs, eff_cpu_limit,
                     )
@@ -355,7 +357,7 @@ class ProblemRunner:
                 else:
                     reason = candidate.error_message
                     if candidate.status == "TLE":
-                        reason += "; resource verdict requires Linux calibration"
+                        reason += "; resource verdict awaits paired CPU calibration"
                     version_eval = _version_evaluation(
                         spec, candidate, reason=reason, is_hack=candidate.status == "RE",
                     )

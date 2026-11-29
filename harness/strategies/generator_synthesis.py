@@ -101,6 +101,8 @@ class SynthesisIteration:
     hacked: list[str] = field(default_factory=list)
     cpu_slope: CpuSlopeReport | None = None
     error: str | None = None
+    executed: dict[str, int] = field(default_factory=dict)
+    rejection_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +114,8 @@ class SynthesisIteration:
             "hacked": self.hacked,
             "cpu_slope": self.cpu_slope.to_dict() if self.cpu_slope else None,
             "error": self.error,
+            "executed": self.executed,
+            "rejection_reasons": self.rejection_reasons,
         }
 
 
@@ -367,6 +371,8 @@ def run_generator_synthesis(
 
         slope_samples: list[tuple[int, float, float]] = []
         round_hacked: list[str] = []
+        executed: dict[str, int] = {}
+        rejection_reasons = list(validation_errors)
 
         for data in valid_inputs:
             if deadline is not None and monotonic() >= deadline:
@@ -381,8 +387,14 @@ def run_generator_synthesis(
                 deadline=deadline,
             )
             if ev.reference.verdict != "OK":
+                if len(rejection_reasons) < 5:
+                    rejection_reasons.append(f"Reference {ev.reference.verdict}: {ev.reference.reason}")
                 continue
             for v in ev.versions:
+                if v.verdict not in {"SKIPPED_BUDGET", "COMPILE_ERROR", "LAUNCH_ERROR"}:
+                    executed[v.version_id] = executed.get(v.version_id, 0) + 1
+                if v.verdict in {"TLE_UNCONFIRMED", "COMPILE_ERROR", "REFERENCE_ERROR", "CHECKER_ERROR", "SKIPPED_BUDGET"} and len(rejection_reasons) < 5:
+                    rejection_reasons.append(f"{v.version_id} {v.verdict}: {v.reason}")
                 if v.version_id == target_version:
                     slope_samples.append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
                 if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
@@ -399,6 +411,8 @@ def run_generator_synthesis(
                 valid_count=len(valid_inputs),
                 hacked=sorted(set(round_hacked)),
                 cpu_slope=slope,
+                executed=executed,
+                rejection_reasons=rejection_reasons,
             )
         )
         if not valid_inputs:
