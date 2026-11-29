@@ -246,7 +246,7 @@ class RunnerGateTests(unittest.TestCase):
         memory = RunResult("MLE", 1, 0.03, 0.03, "", "")
         for final, verdict in (
             (slow, "TLE"), (marginal, "TLE_UNCONFIRMED"),
-            (expired, "SKIPPED_BUDGET"), (memory, "MLE"),
+            (expired, "SKIPPED_BUDGET"), (memory, "TLE_UNCONFIRMED"),
         ):
             samples = [healthy, slow, healthy, healthy, slow, final]
             with (
@@ -263,6 +263,22 @@ class RunnerGateTests(unittest.TestCase):
                 self.assertEqual(repeats[0]["reference"]["cpu_time_s"], healthy.cpu_time_s)
                 self.assertEqual(repeats[-1]["candidate"]["status"], final.status)
                 self.assertTrue(all(call.args[1] == b"same input" for call in run.call_args_list))
+
+    def test_memory_calibration_requires_repeat_and_reference_margin(self):
+        healthy = RunResult("OK", 0, 0.03, 0.03, "1\n", "", peak_rss_bytes=8 * 1024 * 1024)
+        memory = RunResult("MLE", 1, 0.03, 0.03, "", "")
+        for final, verdict in ((memory, "MLE"), (healthy, "MLE_UNCONFIRMED")):
+            with (
+                self.subTest(verdict=verdict),
+                patch("harness.runner.runner.sys.platform", "linux"),
+                patch.object(self.runner, "_run_spec", side_effect=[
+                    healthy, memory, healthy, healthy, memory, final,
+                ]),
+            ):
+                evaluation = self.runner.evaluate_input("99", "same input")
+                self.assertEqual(evaluation.versions[0].verdict, verdict)
+                self.assertEqual(len(evaluation.versions[0].resource_repeats), 3)
+                self.assertEqual(evaluation.hacked_versions, [])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux resource limits")
     def test_linux_limits_distinguish_memory_wall_and_overall_deadline(self):

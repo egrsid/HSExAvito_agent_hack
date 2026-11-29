@@ -143,16 +143,28 @@ def _resource_measurement(run: RunResult) -> dict[str, Any]:
     }
 
 
-def _calibrate_tle(
-    reference_runs: list[RunResult], candidate_runs: list[RunResult], cpu_limit: float,
+def _calibrate_resource(
+    reference_runs: list[RunResult], candidate_runs: list[RunResult],
+    cpu_limit: float, memory_limit_mib: int,
 ) -> tuple[str, str, bool]:
     if any(run.status == "SKIPPED_BUDGET" for run in reference_runs + candidate_runs):
         return "SKIPPED_BUDGET", "Overall budget expired during resource calibration", False
     if any(run.status != "OK" or run.stdout != reference_runs[0].stdout for run in reference_runs):
         return "REFERENCE_ERROR", "Reference failed or returned inconsistent output during calibration", False
     for run in candidate_runs:
-        if run.status not in {"OK", "RE", "TLE"}:
+        if run.status not in {"OK", "RE", "TLE", "MLE"}:
             return run.status, run.error_message, False
+    if candidate_runs[0].status == "MLE":
+        memory_margin = memory_limit_mib * 1024 * 1024 // 2
+        reference_ok = all(
+            run.peak_rss_bytes is not None and 0 < run.peak_rss_bytes <= memory_margin
+            for run in reference_runs
+        )
+        if reference_ok and all(run.status == "MLE" for run in candidate_runs):
+            return "MLE", "Allocation failed in three runs with reference RSS below half the limit", False
+        return "MLE_UNCONFIRMED", "Repeated allocation failure or reference RSS margin was missing", False
+    if any(run.status == "MLE" for run in candidate_runs):
+        return "TLE_UNCONFIRMED", "Resource verdict changed to MLE during TLE calibration", False
     confirmed = all(
         candidate.status == "TLE" and eligible_result(
             candidate.status, reference_cpu=reference.cpu_time_s,
@@ -363,15 +375,16 @@ class ProblemRunner:
                         is_hack=result.verdict == "WA",
                         is_tier1_objective=bool(result.details.get("tier1_objective")),
                     )
-                elif candidate.status == "TLE" and (
-                    sys.platform.startswith("linux") or sys.platform == "darwin"
+                elif (
+                    candidate.status in {"TLE", "MLE"} and sys.platform.startswith("linux")
+                    or candidate.status == "TLE" and sys.platform == "darwin"
                 ):
                     # Two further runs on identical input, with paired reference measurements.
                     if len(reference_runs) == 1:
                         reference_runs.extend(run(ref_spec) for _ in range(2))
                     candidate_runs = [candidate, run(spec), run(spec)]
-                    verdict, reason, confirmed = _calibrate_tle(
-                        reference_runs, candidate_runs, eff_cpu_limit,
+                    verdict, reason, confirmed = _calibrate_resource(
+                        reference_runs, candidate_runs, eff_cpu_limit, limits.memory_mib,
                     )
                     version_eval = _version_evaluation(
                         spec, candidate, verdict=verdict, reason=reason, is_hack=confirmed,
