@@ -33,7 +33,7 @@ class CppCompiler:
         self,
         cache_dir: Path,
         compiler: str | None = None,
-        std: str = "c++20",
+        std: str = "c++17",
     ) -> None:
         self.cache_dir = cache_dir
         self.bin_dir = cache_dir / "bin"
@@ -105,9 +105,8 @@ class CppCompiler:
             self.compiler,
             "-O2",
             f"-std={self.std}",
-            "-Wno-narrowing",
-            "-idirafter",
-            str(SHIM_DIR),
+            "-pipe",
+            "-fmax-errors=3",
             str(source_path),
             "-o",
             str(tmp_binary),

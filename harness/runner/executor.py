@@ -146,6 +146,7 @@ def execute_command(
         memory_bytes = memory_limit_mib * 1024 * 1024
     input_bytes = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
     env = {key: value for key, value in os.environ.items() if key in CHILD_ENV_KEYS}
+    env.update(PYTHONINTMAXSTRDIGITS="0", LANG="C.UTF-8")
     if os.name == "nt":
         return _execute_windows(cmd, input_bytes, cwd, env, wall_timeout_s, deadline)
 
@@ -247,7 +248,7 @@ def execute_command(
 def build_command(source_path: Path, binary_path: Path | None = None) -> list[str]:
     """Return the argv list to execute a Python script or compiled C++ binary."""
     if source_path.suffix == ".py":
-        return [sys.executable, str(source_path.resolve())]
+        return [sys.executable, "-B", str(source_path.resolve())]
     if binary_path is not None:
         return [str(binary_path.resolve())]
     raise ValueError(f"Missing compiled binary for non-Python source: {source_path}")

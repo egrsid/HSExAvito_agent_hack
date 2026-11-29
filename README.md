@@ -1,4 +1,22 @@
 # HSExAvito_agent_hack
+## Запуск для организаторов
+
+Нужен Linux с Python 3.12.3, `g++`, `unzip`, `curl` и GNU `timeout`.
+Задайте `TEAM_API_KEY` и `HACK_TOKEN` в окружении.
+
+```bash
+# Все пять задач, общий лимит 30 минут
+timeout -k 2s 1798s bash scripts/run_closed.sh /path/to/problems.zip work/closed
+
+# Одна задача, общий лимит 6 минут
+RUN_SECONDS=320 SUBMIT_TIMEOUT=20s \
+  timeout -k 2s 358s bash scripts/run_closed.sh /path/to/task work/closed-one
+```
+
+Скрипт принимает одну задачу, каталог задач или ZIP. Он обновляет
+`submission_latest.zip` по мере подтверждения кандидатов и в конце
+отправляет непустой архив официальным `client.py`. Отчёт `report.json`,
+архив и ответ судьи `submission_response.json` сохраняются в рабочем каталоге.
 
 Команда проверяет входы локально, сохраняет подтверждённые случаи и передаёт их конкурсному клиенту. Скрипты работают на Python 3.11+ без дополнительных пакетов.
 
