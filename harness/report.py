@@ -773,8 +773,13 @@ def run_autonomous_pipeline(
             now = monotonic()
             if now >= until or ctx.outcomes[vid].status == "hacked":
                 continue
-            slice_end = now + (until - now) / (len(pending) - index)
-            probe_end = now + (slice_end - now) * 0.7
+            saved_replies = (synth_replies or {}).get(vid) if mode != "baseline-raw" else (raw_replies or {}).get(vid)
+            rem = until - now
+            if saved_replies is None and rem < 12.0:
+                break
+            min_slice = 35.0 if saved_replies is None else 0.0
+            slice_end = min(until, now + max(rem / (len(pending) - index), min_slice))
+            probe_end = min(slice_end, now + max((slice_end - now) * 0.85, min(30.0, slice_end - now)))
             versions = open_versions(ctx)
             out = ctx.outcomes[vid]
             before = budget.committed_input + budget.committed_output
@@ -867,7 +872,7 @@ def run_autonomous_pipeline(
         if now >= until:
             break
         if (mode == "full" or ctx.profile_replies) and ctx.profile.input_trust == "uncertain":
-            boot_end = now + (until - now) * 0.5
+            boot_end = min(until, now + max((until - now) * 0.55, min(35.0, until - now)))
             replay_profile = {ctx.pid: ctx.profile_replies[:]} if ctx.profile_replies else bootstrap_replies
             with within(boot_end):
                 ctx.profile, ctx.self_check_errors = _resolve_profile(
@@ -877,7 +882,8 @@ def run_autonomous_pipeline(
                 )
             ctx.seen.clear()
         if mode != "baseline-raw":
-            local_end = until if mode == "zero-llm" else min(until, monotonic() + max(0, until - monotonic()) * 0.45)
+            rem_local = max(0.0, until - monotonic())
+            local_end = until if mode == "zero-llm" else min(until, monotonic() + min(15.0, rem_local * 0.30))
             local_round(ctx, local_end, quick=False)
         edge_reply = (edge_case_replies or {}).get(ctx.pid)
         if (mode == "full" and ctx.profile.input_trust != "uncertain" and open_versions(ctx)
