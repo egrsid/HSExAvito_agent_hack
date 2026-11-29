@@ -24,10 +24,15 @@ from harness.strategies.rag_bank import (
     infer_expected_verdict,
     infer_input_shape,
     is_near_duplicate,
+    normalize_signals,
     statement_fingerprint,
 )
 from harness.strategies.signals import SuspectCard
 from harness.strategies.token_budget import estimate_tokens
+
+MAX_CARDS = 2
+MAX_TOKENS = 300
+_GENERIC_DIFF = {"for", "while", "return", "break", "continue", "min", "max", "int", "long", "list", "vector", "array"}
 
 
 @dataclass(frozen=True)
@@ -120,24 +125,27 @@ def score_card(
         score += 0.08 * tag_sim
         reasons.append(f"tags={tag_sim:.2f}")
 
-    # 2. SuspectCard signals (weight 0.35)
-    card_sigs = set(card.signal_codes)
+    # Signal and diff overlap are normalized by the card's evidence so noisy
+    # variants do not bury a specific matching mechanism.
+    card_sigs = normalize_signals(card.signal_codes)
+    query_signals = normalize_signals(query_signals)
     if card_sigs and query_signals:
-        sig_sim = _jaccard(card_sigs, query_signals)
+        sig_sim = len(card_sigs & query_signals) / len(card_sigs)
         if sig_sim > 0:
             score += 0.30 * sig_sim
             overlap = sorted(card_sigs & query_signals)
             reasons.append("signals=" + ",".join(overlap[:3]))
-    if query_loop_increase and ("LOOP_DEPTH_INCREASE" in card_sigs or card.verdict == "TLE"):
+    if query_loop_increase and ("HIGHER_LOOP_DEPTH" in card_sigs or card.verdict == "TLE"):
         score += 0.03
         reasons.append("loop_growth")
     if card.language == query_language:
         score += 0.02
 
     # 3. Code diff tokens (weight 0.20)
-    card_kws = set(card.diff_keywords)
+    card_kws = set(card.diff_keywords) - _GENERIC_DIFF
+    query_diff_kws = query_diff_kws - _GENERIC_DIFF
     if card_kws and query_diff_kws:
-        kw_sim = _jaccard(card_kws, query_diff_kws)
+        kw_sim = len(card_kws & query_diff_kws) / len(card_kws)
         if kw_sim > 0:
             score += 0.20 * kw_sim
             reasons.append(f"diff={kw_sim:.2f}")
@@ -173,10 +181,14 @@ def retrieve_cards(
     if max_cards <= 0 or max_tokens <= 0 or not bank.cards:
         return []
 
-    st_hash = exclude_statement_sha256 or statement_fingerprint(statement)
+    max_cards = min(max_cards, MAX_CARDS)
+    max_tokens = min(max_tokens, MAX_TOKENS)
+    excluded_hashes = set(bank.excluded_statement_sha256) | {statement_fingerprint(statement)}
+    if exclude_statement_sha256:
+        excluded_hashes.add(exclude_statement_sha256)
     query_shape, query_tags_tuple = infer_input_shape(statement, reference_src, schema=schema)
     query_tags = set(query_tags_tuple)
-    query_signals = {s.code for s in suspect_card.signals}
+    query_signals = normalize_signals(s.code for s in suspect_card.signals)
     query_diff_kws = set(extract_diff_keywords(reference_src, variant_src))
     query_verdict = infer_expected_verdict(suspect_card, tuple(query_diff_kws))
     query_loop_increase = suspect_card.max_loop_depth_var > suspect_card.max_loop_depth_ref
@@ -185,11 +197,13 @@ def retrieve_cards(
     for card in bank.cards:
         ver = card.verification or {}
         # Strict anti-leakage checks
-        if st_hash and ver.get("statement_sha256") == st_hash:
+        if not ver.get("reverified") or ver.get("statement_sha256") in excluded_hashes:
             continue
         if exclude_problem_id and str(ver.get("problem_id") or "") == str(exclude_problem_id):
             continue
 
+        if card.input_shape != query_shape and not (set(card.structure_tags) & query_tags):
+            continue
         allowed, new_param_note = _check_tried_family(card, tried_families)
         if not allowed:
             continue
@@ -218,24 +232,14 @@ def retrieve_cards(
     candidates.sort(key=lambda item: (-item.score, item.card.card_id))
 
     selected: list[RetrievedCard] = []
-    selected_dicts: list[dict[str, Any]] = []
     for cand in candidates:
         if len(selected) >= max_cards:
             break
         if any(is_near_duplicate(cand.card, prev.card) for prev in selected):
             continue
 
-        # Fit strictly within max_tokens (trim text slightly only if needed)
-        fitted_dict: dict[str, Any] | None = None
-        for limit in (160, 110, 75):
-            trial_dict = cand.to_prompt_dict(max_text=limit)
-            if estimate_tokens([*selected_dicts, trial_dict]) <= max_tokens:
-                fitted_dict = trial_dict
-                break
-        if fitted_dict is None:
-            continue
-        selected.append(cand)
-        selected_dicts.append(fitted_dict)
+        if len(format_retrieved_cards([*selected, cand], max_tokens=max_tokens)) > len(selected):
+            selected.append(cand)
 
     return selected
 
@@ -246,8 +250,11 @@ def format_retrieved_cards(
     max_tokens: int = 300,
 ) -> list[dict[str, Any]]:
     """Serialize selected cards into compact prompt dicts strictly <= ``max_tokens``."""
+    max_tokens = min(max_tokens, MAX_TOKENS)
     out: list[dict[str, Any]] = []
     for item in retrieved:
+        if len(out) == MAX_CARDS:
+            break
         for limit in (160, 110, 75):
             trial = item.to_prompt_dict(max_text=limit)
             if estimate_tokens([*out, trial]) <= max_tokens:

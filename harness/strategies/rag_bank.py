@@ -8,7 +8,7 @@ open-final, and current tasks by both problem ID and statement SHA-256.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from hashlib import sha256
@@ -28,6 +28,18 @@ BANK_SCHEMA_VERSION = 1
 
 _WORD_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9_]+")
 _OPERATOR_RE = re.compile(r"<=|>=|==|!=|<<|>>|<|>")
+_DIFF_PATTERNS = {
+    "front_insert": r"\.insert\s*\(\s*0\s*,",
+    "dense_2d": r"\[\s*\[\s*(?:0|none)\s*\]\s*\*|\bvector\s*<\s*(?:std::)?vector\b",
+    "int32": r"\b(?:u?int32_t|int32|integer32)\b",
+    "quadratic_pairs": r"\b(?:itertools\.)?combinations\s*\([^,]+,\s*2\s*\)",
+}
+SIGNAL_ALIASES = {
+    "INT32_PRODUCT": "INT32_OVERFLOW", "INT32_MULTIPLICATION": "INT32_OVERFLOW",
+    "MEMORY_ALLOC_RISK": "LARGE_2D_ALLOC_MLE", "QUADRATIC_ALLOCATION": "LARGE_2D_ALLOC_MLE",
+    "LOOP_DEPTH_INCREASE": "HIGHER_LOOP_DEPTH", "DEEP_RECURSION": "RECURSION_DEPTH_RISK",
+    "STATIC_ARRAY_BOUND": "BUFFER_BOUND", "QUADRATIC_CONTAINER": "QUADRATIC_INSORT_OR_INSERT",
+}
 
 _DIFF_KEYWORDS = frozenset({
     "int", "long", "double", "float", "decimal", "setprecision", "fixed",
@@ -65,7 +77,12 @@ _MODIFIER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def statement_fingerprint(statement: str) -> str:
     """Return canonical SHA-256 hex digest of a problem statement."""
-    return sha256(statement.encode("utf-8")).hexdigest()
+    normalized = statement.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def normalize_signals(codes: Iterable[str]) -> set[str]:
+    return {SIGNAL_ALIASES.get(code.upper(), code.upper()) for code in codes}
 
 
 def infer_input_shape(
@@ -96,12 +113,15 @@ def infer_input_shape(
             tags.append(tag)
 
     if schema is not None:
-        fields = getattr(schema, "fields", None)
-        if isinstance(fields, Sequence) and any(getattr(f, "repeat", None) for f in fields):
+        fields = schema.get("fields") if isinstance(schema, Mapping) else getattr(schema, "fields", None)
+        def field_attr(item: Any, name: str) -> Any:
+            return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+
+        if isinstance(fields, Sequence) and any(field_attr(f, "repeat") or field_attr(f, "count") for f in fields):
             if primary == "scalar":
                 primary = "array"
                 tags[0] = "array"
-            if len(fields) >= 2 and getattr(fields[0], "name", "") in {"t", "T", "tests"}:
+            if len(fields) >= 2 and field_attr(fields[0], "name") in {"t", "T", "tests"}:
                 if "multi_test" not in tags:
                     tags.append("multi_test")
 
@@ -120,8 +140,9 @@ def extract_diff_keywords(reference_src: str, variant_src: str) -> tuple[str, ..
     if not changed:
         return ()
 
-    found: list[str] = []
-    seen: set[str] = set()
+    changed_text = "\n".join(changed).lower()
+    found = [key for key, pattern in _DIFF_PATTERNS.items() if re.search(pattern, changed_text)]
+    seen = set(found)
     for line in changed:
         for op in _OPERATOR_RE.findall(line):
             tok = f"op:{op}"
@@ -137,15 +158,15 @@ def extract_diff_keywords(reference_src: str, variant_src: str) -> tuple[str, ..
 
 def infer_expected_verdict(card: SuspectCard, diff_keywords: Sequence[str] = ()) -> str:
     """Infer the most likely failure verdict from SuspectCard signals and diff tokens."""
-    codes = {sig.code for sig in card.signals}
-    if "STATIC_ARRAY_BOUND" in codes or "DEEP_RECURSION" in codes or "ZERO_DIVISION_RISK" in codes:
+    codes = normalize_signals(sig.code for sig in card.signals)
+    if "LARGE_2D_ALLOC_MLE" in codes or "dense_2d" in diff_keywords:
+        return "MLE"
+    if {"BUFFER_BOUND", "RECURSION_DEPTH_RISK", "ZERO_DIVISION_RISK"} & codes:
         return "RE"
     if (
-        "LOOP_DEPTH_INCREASE" in codes
-        or "QUADRATIC_CONTAINER" in codes
-        or "EXPONENTIAL_RECURSION" in codes
+        {"HIGHER_LOOP_DEPTH", "QUADRATIC_INSORT_OR_INSERT", "EXPONENTIAL_RECURSION"} & codes
         or card.max_loop_depth_var > card.max_loop_depth_ref
-        or "insort" in diff_keywords
+        or {"insort", "front_insert", "quadratic_pairs"}.intersection(diff_keywords)
     ):
         return "TLE"
     if "MEMORY_ALLOC_RISK" in codes or "resize" in diff_keywords:
@@ -298,7 +319,7 @@ class RagBank:
         )
 
 
-def compute_bank_version(cards: Sequence[RagCard], excluded_hashes: Sequence[str]) -> str:
+def compute_bank_version(cards: Sequence[RagCard], excluded_hashes: Sequence[str], *, release: str = "v6") -> str:
     canonical = json.dumps(
         {
             "schema_version": BANK_SCHEMA_VERSION,
@@ -308,7 +329,7 @@ def compute_bank_version(cards: Sequence[RagCard], excluded_hashes: Sequence[str
         sort_keys=True,
         ensure_ascii=False,
     )
-    return "v6-rag-" + sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    return f"{release}-rag-" + sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 
 def load_excluded_hashes_from_manifest(manifest_path: Path | None) -> tuple[set[str], set[str]]:
@@ -351,6 +372,7 @@ def build_rag_bank(
     allowed_statement_sha256: Iterable[str] = (),
     require_reverified: bool = True,
     near_dup_threshold: float = 0.80,
+    release: str = "v6",
 ) -> tuple[RagBank, dict[str, int]]:
     """Filter, validate, deduplicate, and freeze a reproducible RagBank."""
     excluded = {h for h in excluded_statement_sha256 if h}
@@ -375,7 +397,7 @@ def build_rag_bank(
         if st_hash and st_hash in excluded:
             stats["rejected_excluded_hash"] += 1
             continue
-        if allowed and st_hash and st_hash not in allowed:
+        if allowed and st_hash not in allowed:
             stats["rejected_not_in_allowed"] += 1
             continue
         if any(is_near_duplicate(card, existing, threshold=near_dup_threshold) for existing in accepted):
@@ -388,7 +410,7 @@ def build_rag_bank(
     excluded_sorted = sorted(excluded)
     bank = RagBank(
         schema_version=BANK_SCHEMA_VERSION,
-        bank_version=compute_bank_version(accepted, excluded_sorted),
+        bank_version=compute_bank_version(accepted, excluded_sorted, release=release),
         created_from=list(created_from),
         excluded_statement_sha256=excluded_sorted,
         cards=accepted,
