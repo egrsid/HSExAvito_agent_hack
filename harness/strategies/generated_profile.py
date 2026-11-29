@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from time import monotonic
 from typing import Any
 
@@ -14,8 +15,9 @@ from harness.strategies.qwen_client import QwenUsage, call_qwen, extract_json_co
 from harness.strategies.token_budget import TokenBudget, estimate_tokens
 from harness.task_profile import (
     ANSWER_KINDS,
-    FloatTolerance,
     WITNESS_KINDS,
+    FloatTolerance,
+    InconclusiveInput,
     OutputControl,
     ProfileControls,
     ProfileUncertain,
@@ -24,21 +26,24 @@ from harness.task_profile import (
     check_float_witness,
     extract_samples,
     make_float_checker,
-    make_header_witness_checker,
     restrict_profile,
     sample_controls,
     self_check,
+    statement_header_checker,
+    validate_batch_locally,
 )
 
 BOOTSTRAP_SYSTEM_PROMPT = """Построй профиль олимпиадной задачи по условию и коду эталона. Ответ — ТОЛЬКО JSON:
 {"answer_kind":"exact|float|multiple|float_witness","eps":1e-6,
  "tolerance":"absolute|relative|either","input_schema":null,"validate_py":"","check_py":"",
- "invalid_inputs":[],"output_controls":[{"input":"…","reference":"…","candidate":"…","accepted":true}]}
+ "unchecked_constraints":[],"invalid_inputs":[],
+ "output_controls":[{"input":"…","reference":"…","candidate":"…","accepted":true}]}
 
 Правила для validate_py (ОБЯЗАТЕЛЬНО):
 1) Напиши быструю чистую Python-функцию `def validate_input(text):` (бросай `ValueError` при нарушении, возвращай `None` при успехе). Поле `input_schema` оставь `null` — используй обычный Python, он надёжнее для условных форматов (например `N=0` без следующей строки, токен `null`, мульти-тесты `t`, деревья, геометрия).
 2) Сверь точный порядок чтения ввода с `reference_code`! ВСЕГДА разбирай ввод по токенам (`tokens = text.split()`), как `cin >>` в C++ — не требуй жёстких переносов строк (например, `N` и `root` могут стоять в одной строке или на разных), кроме задач на строки с пробелами или пустую строку при `N=0`. Проверяй границы всех чисел, счётчики, сумму `sum(n)` по тестам, уникальность, отсутствие лишних/недостающих токенов и структурные гарантии условия (связность/дерево проверяй за O(N); O(N^2)-проверку вроде непересечения делай для N<=500 и быстрой сеткой/интервалами для больших N).
-3) Дай 2-4 коротких `invalid_inputs`, нарушающих по одному ограничению. Никакой сети, файлов, os/sys/open.
+3) Если конкретный вход вне области, для которой ты умеешь полностью проверить условие, бросай RuntimeError с причиной. Если правило нигде не проверяется, перечисли его в unchecked_constraints.
+4) Дай 2-4 коротких `invalid_inputs`, нарушающих по одному ограничению. Никакой сети, файлов, os/sys/open.
 
 Правила для ответа (`answer_kind` и `check_py`):
 - `exact`: ответ однозначен (числа, строки, YES/NO, отсортированный массив). `check_py` оставь `""`.
@@ -78,41 +83,61 @@ def _worker_batch_validator(
     batch_prog = GeneratedProgram(source, "validate_batch")
 
     def validate_batch(items: list[bytes]) -> list[str | None]:
-        if not items:
-            return []
-        texts: list[str] = []
-        decode_errs: dict[int, str] = {}
+        result: list[str | None] = [None] * len(items)
+        pending: list[tuple[int, str]] = []
         for idx, data in enumerate(items):
             try:
-                texts.append(data.decode("utf-8"))
+                pending.append((idx, data.decode("utf-8")))
             except UnicodeDecodeError as exc:
-                decode_errs[idx] = str(exc)
-                texts.append("")
-        try:
-            res = checked_call(
-                worker,
-                batch_prog,
-                {"inputs": texts},
-                timeout_s=_worker_timeout(deadline, default_s=5.0),
-                max_output_bytes=8_000_000,
-            )
-            raw_results = res.get("results")
-            if not isinstance(raw_results, list) or len(raw_results) != len(items):
-                raise ValueError("Invalid batch validation response")
-        except (OSError, ValueError, ProfileUncertain) as exc:
-            # Fallback to item-level error markers so caller can decide
-            return [decode_errs.get(i) or f"batch validator error: {exc}" for i in range(len(items))]
+                result[idx] = str(exc)
+        if not pending:
+            return result
 
-        out: list[str | None] = []
-        for idx, item in enumerate(raw_results):
-            if idx in decode_errs:
-                out.append(decode_errs[idx])
-            elif isinstance(item, dict) and item.get("valid") is True:
-                out.append(None)
-            else:
-                reason = item.get("reason") if isinstance(item, dict) else "rejected"
-                out.append(str(reason or "Validator rejected input"))
-        return out
+        # Isolate a failed item without restarting the worker for every healthy input.
+        batch_deadline = monotonic() + 5.0
+        if deadline is not None:
+            batch_deadline = min(batch_deadline, deadline)
+        remaining_calls = 15
+
+        def scan(chunk: list[tuple[int, str]], chunk_deadline: float) -> None:
+            nonlocal remaining_calls
+            try:
+                if remaining_calls == 0:
+                    raise ProfileUncertain("Batch validation retry limit exceeded")
+                remaining_calls -= 1
+                # Leave time to isolate a slow item before using the entire chunk's allowance.
+                remaining = _worker_timeout(chunk_deadline, default_s=5.0)
+                timeout = max(0.05, remaining / 2) if len(chunk) > 1 else remaining
+                response = checked_call(
+                    worker, batch_prog, {"inputs": [text for _, text in chunk]},
+                    timeout_s=timeout, max_output_bytes=8_000_000,
+                )
+                entries = response.get("results")
+                if not isinstance(entries, list) or len(entries) != len(chunk):
+                    raise ProfileUncertain("Invalid batch validation response")
+            except (OSError, ValueError) as exc:
+                now = monotonic()
+                if len(chunk) > 1 and remaining_calls >= 2 and now < chunk_deadline - 0.1:
+                    mid = len(chunk) // 2
+                    scan(chunk[:mid], (now + chunk_deadline) / 2)
+                    scan(chunk[mid:], chunk_deadline)
+                else:
+                    for idx, _ in chunk:
+                        result[idx] = InconclusiveInput(str(exc) or type(exc).__name__)
+                return
+
+            for (idx, _), entry in zip(chunk, entries):
+                valid = entry.get("valid") if isinstance(entry, dict) else None
+                if valid is False:
+                    reason = str(entry.get("reason") or "Validator rejected input")
+                    result[idx] = (
+                        InconclusiveInput(reason) if reason == "validate_input must return None or bool" else reason
+                    )
+                elif valid is not True:
+                    result[idx] = InconclusiveInput("Invalid item validation response")
+
+        scan(pending, batch_deadline)
+        return result
 
     return validate_batch
 
@@ -222,20 +247,17 @@ def _parse_profile(
     extension = _worker_validator(worker, GeneratedProgram(source, "validate_input"), None) if source.strip() else None
     batch_ext = _worker_batch_validator(worker, source, None) if source.strip() else None
 
-    def validate(data: bytes) -> None:
+    def validate_schema(data: bytes) -> None:
         if schema is not None:
             schema.validate(data)
+
+    def validate(data: bytes) -> None:
+        validate_schema(data)
         if extension is not None:
             extension(data)
 
     def validate_batch(items: list[bytes]) -> list[str | None]:
-        errs: list[str | None] = [None] * len(items)
-        if schema is not None:
-            for i, d in enumerate(items):
-                try:
-                    schema.validate(d)
-                except ValueError as exc:
-                    errs[i] = str(exc)
+        errs = validate_batch_locally(items, validate=validate_schema)
         if batch_ext is not None:
             pending_idx = [i for i, e in enumerate(errs) if e is None]
             if pending_idx:
@@ -264,14 +286,14 @@ def _parse_profile(
             except (ValueError, ProfileUncertain) as exc:
                 # Keep the validator, degrade only witness checker to Tier-1 objective checker!
                 limitations.append(f"Witness checker self-check incomplete ({exc}); using Tier-1 objective check")
-                checker = make_header_witness_checker(answer_kind, eps, tolerance)
+                checker = statement_header_checker(statement, answer_kind, eps, tolerance)
                 requires_checker = True
             else:
                 checker = cand_checker
                 controls.extend(w_controls)
         else:
             limitations.append("No custom witness checker synthesized; using Tier-1 objective check")
-            checker = make_header_witness_checker(answer_kind, eps, tolerance)
+            checker = statement_header_checker(statement, answer_kind, eps, tolerance)
             requires_checker = True
 
     valid_inputs = tuple(inp for inp, _ in samples)
@@ -303,7 +325,11 @@ def _parse_profile(
         input_trust="self_checked",
         limitations=tuple(dict.fromkeys(limitations)),
         validate_batch=validate_batch,
+        unchecked_constraints=tuple(str(item) for item in raw_unchecked if item)
+            if isinstance(raw_unchecked, list) else (str(raw_unchecked),),
     )
+    if requires_checker:
+        controls = [case for case in controls if case.accepted or not case.candidate]
     return profile, ProfileControls(valid_inputs, tuple(dict.fromkeys(invalids)), tuple(controls))
 
 
@@ -360,7 +386,20 @@ def bootstrap_profile_with_qwen(
             usage = QwenUsage.from_dict(raw.get("usage"))
             parsed, _ = extract_json_content(raw)
             profile, controls = _parse_profile(problem_id, parsed, statement, iso, deadline, reference_output)
-            errors = self_check(profile, controls, deadline=deadline)
+            errors = self_check(profile, replace(controls, output_cases=()), deadline=deadline)
+            if not errors:
+                errors = self_check(profile, ProfileControls((), (), controls.output_cases), deadline=deadline)
+                if errors and profile.answer_kind in WITNESS_KINDS and not profile.requires_checker:
+                    _, _, tolerance = answer_format(statement)
+                    profile = replace(
+                        profile,
+                        checker=statement_header_checker(statement, profile.answer_kind, profile.eps, tolerance),
+                        requires_checker=True,
+                        limitations=(*profile.limitations, "Witness checker failed controls: " + "; ".join(errors)),
+                    )
+                    partial_controls = tuple(case for case in sample_controls(extract_samples(statement))
+                                             if case.accepted or not case.candidate)
+                    errors = self_check(profile, ProfileControls((), (), partial_controls), deadline=deadline)
         except (ValueError, TypeError, LookupError, AttributeError, OSError, ProfileUncertain) as exc:
             errors = [f"Profile bootstrap failed: {exc}"]
         finally:
