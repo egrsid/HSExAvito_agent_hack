@@ -107,6 +107,7 @@ class SynthesisIteration:
     hacked: list[str] = field(default_factory=list)
     cpu_slope: CpuSlopeReport | None = None
     error: str | None = None
+    executed: dict[str, int] = field(default_factory=dict)
     family: str = ""
     seed: int | None = None
     checked_count: int = 0
@@ -125,6 +126,7 @@ class SynthesisIteration:
             "hacked": self.hacked,
             "cpu_slope": self.cpu_slope.to_dict() if self.cpu_slope else None,
             "error": self.error,
+            "executed": self.executed,
             "family": self.family,
             "seed": self.seed,
             "checked_count": self.checked_count,
@@ -437,6 +439,7 @@ def run_generator_synthesis(
         valid_inputs, validation_errors = _validate_case_list(raw_cases, profile)
 
         slope_samples: list[tuple[int, float, float]] = []
+        executed: dict[str, int] = {}
         round_hacked: list[str] = []
         observations: list[dict[str, Any]] = []
         checked_count = 0
@@ -465,6 +468,8 @@ def run_generator_synthesis(
             if ev.reference.verdict != "OK":
                 continue
             for v in ev.versions:
+                if v.verdict not in {"SKIPPED_BUDGET", "COMPILE_ERROR", "LAUNCH_ERROR"}:
+                    executed[v.version_id] = executed.get(v.version_id, 0) + 1
                 if v.version_id == target_version:
                     slope_samples.append((len(data), ev.reference.cpu_time_s, v.cpu_time_s))
                 if v.is_hack and not (v.verdict == "WA" and profile.requires_checker and not v.is_tier1_objective):
@@ -500,7 +505,7 @@ def run_generator_synthesis(
         observations.sort(key=lambda item: (item["verdict"] == "OK", -item["bytes"]))
         result.iterations.append(SynthesisIteration(
             round_no, hypothesis, expected_verdict, len(raw_cases), len(valid_inputs),
-            hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed,
+            hacked=sorted(set(round_hacked)), cpu_slope=slope, family=family, seed=round_seed, executed=executed,
             checked_count=checked_count, validation_errors=validation_errors,
             target_observations=observations[:4], feedback=feedback,
             rag_card_ids=round_rag_ids,

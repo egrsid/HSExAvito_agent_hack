@@ -56,7 +56,7 @@ def confirm_counterexample(
     version. Its TLE result must already include the runner's repeated measurement
     and margin checks. The caller owns persistence and report updates.
     """
-    if verdict not in {"WA", "RE", "TLE"}:
+    if verdict not in {"WA", "RE", "TLE", "MLE"}:
         return Confirmation(None, f"Unsupported confirmation verdict {verdict}")
     # A witness checker may be incomplete. The repeat must then supply objective evidence.
     issue = profile.confirmation_issue(verdict, objective_mismatch=True)
@@ -64,12 +64,13 @@ def confirm_counterexample(
         return Confirmation(None, issue)
 
     attempts = 0
+    evidence = ""
 
     def expired() -> bool:
         return deadline is not None and monotonic() >= deadline
 
     def verify(candidate: bytes) -> str | None:
-        nonlocal attempts
+        nonlocal attempts, evidence
         if expired():
             return "Confirmation deadline exceeded"
         attempts += 1
@@ -91,16 +92,19 @@ def confirm_counterexample(
             return f"Version {version_id} was not evaluated"
         if observed.verdict != verdict or not observed.is_hack:
             return f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}"
+        evidence = observed.reason
         return profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
 
     failure = verify(data)
     if failure is not None:
         return Confirmation(None, failure, attempts)
     if verdict == "TLE":
-        return Confirmation(data, "Reproduced calibrated TLE", attempts)
+        return Confirmation(data, f"Reproduced calibrated TLE: {evidence}", attempts)
     failure = verify(data)
     if failure is not None:
         return Confirmation(None, failure, attempts)
+    if verdict == "MLE":
+        return Confirmation(data, f"Reproduced Linux memory-limit failure twice: {evidence}", attempts)
 
     best = data
     seen = {sha256(data).digest()}
@@ -137,13 +141,17 @@ def confirm_with_runner(
     *,
     deadline: float | None = None,
     max_trials: int = 24,
+    observe: Callable[[BatchEvaluation], None] | None = None,
 ) -> Confirmation:
     """Replay using the given profile and the runner's usual resource calibration."""
     def evaluate(candidate: bytes, version: str, current_deadline: float | None) -> BatchEvaluation:
-        return runner.evaluate_input(
+        result = runner.evaluate_input(
             profile.problem_id, candidate, input_name=f"confirm:{version}", versions=[version],
             checker=profile.checker, validate=profile.validate, deadline=current_deadline,
         )
+        if observe is not None:
+            observe(result)
+        return result
 
     return confirm_counterexample(
         profile, data, version_id, verdict, evaluate, deadline=deadline, max_trials=max_trials,
