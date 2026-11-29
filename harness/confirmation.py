@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from itertools import chain
 from time import monotonic
+from typing import Any
 
 from harness.input_gate import InputBudgetExceeded, validate_candidate
 from harness.runner.runner import BatchEvaluation, ProblemRunner
@@ -58,6 +59,7 @@ def confirm_counterexample(
     *,
     deadline: float | None = None,
     max_trials: int = 24,
+    trace: list[dict[str, Any]] | None = None,
 ) -> Confirmation:
     """Return reproducible bytes, or leave the version open with a concrete reason.
 
@@ -80,7 +82,13 @@ def confirm_counterexample(
     def verify(candidate: bytes) -> Confirmation | None:
         nonlocal attempts
 
+        record: dict[str, Any] | None = None
+
         def failure(status: str, reason: str) -> Confirmation:
+            if record is not None:
+                if record["validation"] == "PENDING":
+                    record["validation"] = status
+                record.update(status=status, reason=reason)
             return Confirmation(None, reason, attempts, status)
 
         def budget_failure() -> Confirmation:
@@ -89,6 +97,9 @@ def confirm_counterexample(
         if expired():
             return budget_failure()
         attempts += 1
+        if trace is not None:
+            record = {"input_sha256": sha256(candidate).hexdigest(), "validation": "PENDING"}
+            trace.append(record)
         try:
             validate_candidate(candidate, validate=profile.validate, max_input_bytes=profile.max_input_bytes)
         except InputBudgetExceeded as exc:
@@ -97,12 +108,16 @@ def confirm_counterexample(
             return failure("INVALID_INPUT", str(exc))
         except Exception as exc:
             return failure("VALIDATOR_ERROR", str(exc) or type(exc).__name__)
+        if record is not None:
+            record["validation"] = "OK"
         if expired():
             return budget_failure()
         try:
             result = evaluate(candidate, version_id, deadline)
         except (OSError, RuntimeError, ValueError) as exc:
             return failure("ENVIRONMENT_ERROR", str(exc) or type(exc).__name__)
+        if record is not None:
+            record["evaluation"] = result.to_dict()
         if expired():
             return budget_failure()
         if result.problem_id != profile.problem_id or result.input_bytes != len(candidate):
@@ -117,7 +132,11 @@ def confirm_counterexample(
             return failure(_failure_status(observed.verdict),
                            f"Expected confirmed {verdict}, got {observed.verdict}: {observed.reason}")
         issue = profile.confirmation_issue(verdict, objective_mismatch=observed.is_tier1_objective)
-        return failure("UNCONFIRMED", issue) if issue is not None else None
+        if issue is not None:
+            return failure("UNCONFIRMED", issue)
+        if record is not None:
+            record["status"] = "MATCHED"
+        return None
 
     failure = verify(data)
     if failure is not None:
@@ -163,6 +182,7 @@ def confirm_with_runner(
     *,
     deadline: float | None = None,
     max_trials: int = 24,
+    trace: list[dict[str, Any]] | None = None,
 ) -> Confirmation:
     """Replay using the given profile and the runner's usual resource calibration."""
     def evaluate(candidate: bytes, version: str, current_deadline: float | None) -> BatchEvaluation:
@@ -172,7 +192,7 @@ def confirm_with_runner(
         )
 
     return confirm_counterexample(
-        profile, data, version_id, verdict, evaluate, deadline=deadline, max_trials=max_trials,
+        profile, data, version_id, verdict, evaluate, deadline=deadline, max_trials=max_trials, trace=trace,
     )
 
 
@@ -202,6 +222,8 @@ def main() -> int:
 
     deadline = monotonic() + args.seconds
     digest = None
+    trace: list[dict[str, Any]] = []
+    profile_source = None
     try:
         data = args.candidate.read_bytes()
         digest = sha256(data).hexdigest()
@@ -210,6 +232,7 @@ def main() -> int:
             result = Confirmation(None, "Task profile is missing", status="ENVIRONMENT_ERROR")
         else:
             profile, controls = loaded
+            profile_source = profile.source
             issues = self_check(profile, controls, deadline=deadline)
             if monotonic() >= deadline:
                 result = Confirmation(None, "Profile check deadline exceeded", status="SKIPPED_BUDGET")
@@ -217,7 +240,9 @@ def main() -> int:
                 result = Confirmation(None, "; ".join(issues), status="VALIDATOR_ERROR")
             else:
                 runner = ProblemRunner(problems_dir=args.problems, compiler=args.compiler)
-                result = confirm_with_runner(runner, profile, data, args.version, args.verdict, deadline=deadline)
+                result = confirm_with_runner(
+                    runner, profile, data, args.version, args.verdict, deadline=deadline, trace=trace,
+                )
         if result.data is not None:
             args.output.write_bytes(result.data)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -227,6 +252,8 @@ def main() -> int:
         "input_sha256": digest,
         "verdict": args.verdict,
         "environment": platform(),
+        "profile_source": profile_source,
+        "replays": trace,
         "status": result.status,
         "reason": result.reason,
         "attempts": result.attempts,

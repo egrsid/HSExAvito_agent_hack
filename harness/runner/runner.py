@@ -51,6 +51,8 @@ class VersionEvaluation:
     stderr_preview: str = ""
     is_hack: bool = False
     is_tier1_objective: bool = False
+    peak_rss_bytes: int | None = None
+    resource_repeats: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +61,9 @@ class VersionEvaluation:
             "language": self.language,
             "verdict": self.verdict,
             "is_hack": self.is_hack,
+            "is_tier1_objective": self.is_tier1_objective,
+            "peak_rss_bytes": self.peak_rss_bytes,
+            "resource_repeats": list(self.resource_repeats),
             "cpu_time_s": round(self.cpu_time_s, 6),
             "wall_time_s": round(self.wall_time_s, 6),
             "returncode": self.returncode,
@@ -76,6 +81,7 @@ class BatchEvaluation:
     cpu_limit_s: float
     reference: VersionEvaluation
     versions: list[VersionEvaluation] = field(default_factory=list)
+    memory_limit_mib: int | None = None
 
     @property
     def hacked_versions(self) -> list[str]:
@@ -89,6 +95,7 @@ class BatchEvaluation:
             "input_name": self.input_name,
             "input_bytes": self.input_bytes,
             "cpu_limit_s": self.cpu_limit_s,
+            "memory_limit_mib": self.memory_limit_mib,
             "hacked_versions": self.hacked_versions,
             "reference": self.reference.to_dict(),
             "versions": [v.to_dict() for v in self.versions],
@@ -105,6 +112,7 @@ def _preview(text: str, limit: int = 160) -> str:
 def _version_evaluation(
     spec: SolutionSpec, run: RunResult, *, verdict: str | None = None,
     reason: str | None = None, is_hack: bool = False, is_tier1_objective: bool = False,
+    resource_repeats: tuple[dict[str, Any], ...] = (),
 ) -> VersionEvaluation:
     return VersionEvaluation(
         version_id=spec.version_id,
@@ -119,7 +127,20 @@ def _version_evaluation(
         stderr_preview=_preview(run.stderr),
         is_hack=is_hack,
         is_tier1_objective=is_tier1_objective,
+        peak_rss_bytes=run.peak_rss_bytes,
+        resource_repeats=resource_repeats,
     )
+
+
+def _resource_measurement(run: RunResult) -> dict[str, Any]:
+    return {
+        "status": run.status,
+        "cpu_time_s": run.cpu_time_s,
+        "wall_time_s": run.wall_time_s,
+        "peak_rss_bytes": run.peak_rss_bytes,
+        "wall_timeout_seconds": run.wall_timeout_seconds,
+        "reason": run.error_message,
+    }
 
 
 def _calibrate_tle(
@@ -287,7 +308,10 @@ class ProblemRunner:
         input_data = b""
 
         def finish(reference: VersionEvaluation, versions: list[VersionEvaluation]) -> BatchEvaluation:
-            return BatchEvaluation(pid, input_name, len(input_data), eff_cpu_limit, reference, versions)
+            return BatchEvaluation(
+                pid, input_name, len(input_data), eff_cpu_limit, reference, versions,
+                memory_limit_mib=limits.memory_mib,
+            )
 
         try:
             input_data = input_text if isinstance(input_text, bytes) else input_text.encode("utf-8")
@@ -351,6 +375,10 @@ class ProblemRunner:
                     )
                     version_eval = _version_evaluation(
                         spec, candidate, verdict=verdict, reason=reason, is_hack=confirmed,
+                        resource_repeats=tuple({
+                            "reference": _resource_measurement(ref),
+                            "candidate": _resource_measurement(trial),
+                        } for ref, trial in zip(reference_runs, candidate_runs)),
                     )
                 else:
                     reason = candidate.error_message

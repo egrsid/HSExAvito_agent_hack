@@ -98,8 +98,17 @@ class OpenFinalProfiles(unittest.TestCase):
             (directory / "1-1.py").write_text("input()\nprint(*map(int, input().split()))\n")
             runner = ProblemRunner(directory.parent, cache_dir=root / "cache")
             data = b"2\n2 1\n"
-            confirmed = confirm_with_runner(runner, profile, data, "1-1", "WA")
+            trace = []
+            confirmed = confirm_with_runner(runner, profile, data, "1-1", "WA", trace=trace)
             self.assertEqual(confirmed.data, data)
+            digest = hashlib.sha256(data).hexdigest()
+            repeats = [entry for entry in trace if entry["input_sha256"] == digest]
+            self.assertEqual(len(repeats), 2)
+            for entry in repeats:
+                self.assertEqual(entry["validation"], "OK")
+                self.assertEqual(entry["status"], "MATCHED")
+                self.assertEqual(entry["evaluation"]["reference"]["verdict"], "OK")
+                self.assertEqual(entry["evaluation"]["versions"][0]["verdict"], "WA")
             self.assertGreaterEqual(confirmed.attempts, 2)
             self.assertIsNone(confirm_with_runner(runner, profile, b"0\n2 1\n", "1-1", "WA").data)
 

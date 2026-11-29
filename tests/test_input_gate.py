@@ -258,6 +258,10 @@ class RunnerGateTests(unittest.TestCase):
                 self.assertEqual(ev.versions[0].verdict, verdict)
                 self.assertEqual(bool(ev.hacked_versions), verdict == "TLE")
                 self.assertEqual(run.call_count, 6)
+                repeats = ev.to_dict()["versions"][0]["resource_repeats"]
+                self.assertEqual(len(repeats), 3)
+                self.assertEqual(repeats[0]["reference"]["cpu_time_s"], healthy.cpu_time_s)
+                self.assertEqual(repeats[-1]["candidate"]["status"], final.status)
                 self.assertTrue(all(call.args[1] == b"same input" for call in run.call_args_list))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux resource limits")
@@ -268,6 +272,7 @@ class RunnerGateTests(unittest.TestCase):
         )
         self.assertEqual(memory.status, "MLE")
         self.assertIsNone(memory.wall_timeout_seconds)
+        self.assertGreater(memory.peak_rss_bytes, 0)
         wall = execute_command(
             [sys.executable, "-c", "import time; time.sleep(10)"], b"", wall_timeout_s=0.15,
         )
